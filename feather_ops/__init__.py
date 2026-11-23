@@ -1,6 +1,6 @@
 import torch  # noqa: F401 Import torch before loading the extension.
 
-from . import _C  # noqa: F401 Register native operators before torch.ops use. # ty: ignore[unresolved-import]
+from . import _C  # noqa: F401 Register native operators before torch.ops use.
 from .conv2d import conv3x3_prepacked, prepack_conv2d_weight_3x3
 from .conv2d_module import Conv2d
 from .int8_convrot import (

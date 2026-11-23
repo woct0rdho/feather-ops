@@ -202,7 +202,7 @@ class _CountingMixin(nn.Module):
 
     calls: int
 
-    def forward(self, input):  # ty: ignore[invalid-mutable-override]
+    def forward(self, input):
         self.calls = getattr(self, "calls", 0) + 1
         return super().forward(input)
 
