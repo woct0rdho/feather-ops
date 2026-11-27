@@ -2,11 +2,11 @@ import pathlib
 import subprocess
 import sys
 
-from feather_ops import conv2d, int8_convrot, scaled_mm
-from feather_ops.tiles import CONV_TILES, INT8_TILES, SCALED_MM_TILES, conv_block_sizes
+from feather_ops import conv2d, int8_convrot, mm_fp16, scaled_mm
+from feather_ops.tiles import CONV_TILES, INT8_TILES, MM_FP16_TILES, SCALED_MM_TILES, conv_block_sizes
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-MODULES = {scaled_mm: SCALED_MM_TILES, int8_convrot: INT8_TILES, conv2d: CONV_TILES}
+MODULES = {scaled_mm: SCALED_MM_TILES, int8_convrot: INT8_TILES, mm_fp16: MM_FP16_TILES, conv2d: CONV_TILES}
 
 
 def test_generated_header_is_current():

@@ -47,7 +47,7 @@ struct Options
     int64_t k = 8192;
     int warmup_iters = 10;
     int iters = 100;
-    int block_warps_m = 1;
+    int block_warps_m = 2;
     int block_warps_n = 8;
     int unroll_k = 2;
     int repeat_m = 8;
@@ -58,7 +58,7 @@ void print_usage(const char* argv0)
 {
     std::cout << "Usage: " << argv0
               << " [--m M] [--n N] [--k K] [--warmup W] [--iters I] [--warps_m M] [--warps_n N] [--unroll U] [--repeat_m RM] [--repeat_n RN]\n"
-              << "Defaults: --m 8192 --n 8192 --k 8192 --warmup 10 --iters 100 --warps_m 1 --warps_n 8 --unroll 2 --repeat_m 8 --repeat_n 2\n";
+              << "Defaults: --m 8192 --n 8192 --k 8192 --warmup 10 --iters 100 --warps_m 2 --warps_n 8 --unroll 2 --repeat_m 8 --repeat_n 2\n";
 }
 
 Options parse_args(int argc, char** argv)
@@ -123,14 +123,11 @@ int main(int argc, char** argv)
 {
     const Options opts = parse_args(argc, argv);
 
-    const int64_t chunk_k = 16 * opts.unroll_k;
-    if (opts.k % chunk_k != 0) {
-        std::cerr << "K must be divisible by 16 * unroll_k (" << chunk_k << ")" << std::endl;
-        return 1;
-    }
-
+    const int64_t k_pad = ((opts.k + 127) / 128) * 128;
     const size_t a_elems = static_cast<size_t>(opts.m) * opts.k;
-    const size_t b_elems = static_cast<size_t>(opts.k) * opts.n;
+    // The prepack zero-pads K to 128, so the timed kernel may read the padded rows. Fill the whole
+    // allocation with random halfs. The layout is only a transport contract, not arithmetic.
+    const size_t b_elems = static_cast<size_t>(k_pad) * opts.n;
     const size_t c_elems = static_cast<size_t>(opts.m) * opts.n;
 
     // fp16: 2 bytes

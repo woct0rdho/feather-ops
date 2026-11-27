@@ -17,15 +17,16 @@ from torch.library import custom_op
 from .tiles import gemm_block_sizes
 
 # Tile shapes the heuristic can return, each an alias for one row of `SCALED_MM_TILES`, named by the
-# (block_m x block_n) box it covers. The last field overlaps the refill with the WMMAs, which pays on the
-# short tiles (16x64, 32x64, 64x128) and loses on the tall ones.
+# (block_m x block_n) box it covers. The last field is the register-prefetch flag. The shipped heuristic
+# uses the no-prefetch form on the short tiles because the prefetch path measured 30-50% slower there.
 _TILE_16x256 = (1, 8, 4, 1, 2, 0)
-_TILE_16x64 = (1, 2, 4, 1, 2, 1)
-_TILE_32x64 = (1, 2, 2, 2, 2, 1)
-_TILE_64x128 = (1, 4, 2, 4, 2, 1)
+_TILE_16x64 = (1, 2, 4, 1, 2, 0)
+_TILE_32x64 = (1, 2, 2, 2, 2, 0)
+_TILE_64x128 = (1, 4, 2, 4, 2, 0)
 _TILE_128x128 = (2, 2, 2, 4, 4, 0)
 _TILE_128x256 = (1, 8, 4, 8, 2, 0)
-_TILE_128x256_TALL = (2, 4, 4, 4, 2, 0)
+_TILE_16x256_U2 = (1, 8, 2, 1, 2, 0)
+_TILE_128x128_U4 = (2, 4, 4, 4, 2, 0)
 
 # Weights up to this size stay in L2 across M tiles, so the tile height stops being the throughput and
 # the pick follows the output width and the grid instead.
@@ -44,9 +45,9 @@ def select_scaled_mm_config(
 
     Fitted on the shared grid in `bench/cells.py`. The tile height tracks the block count until M is large
     enough that the weight traffic binds: below 128 rows a 16-row tile is the throughput, 129-256 rows want
-    64 columns x 128 rows, and above 512 rows the short 64x128 tile with the refill overlapped is the
-    default, because the weight traffic it re-reads is what binds and a taller tile only helps once `N` is
-    wide enough that the grid, not the traffic, would starve. The 1024-wide and 1281-1792-wide outputs are
+    64 columns x 128 rows, and above 512 rows the short 64x128 tile is the default, because the weight
+    traffic it re-reads is what binds and a taller tile only helps once `N` is wide enough that the grid,
+    not the traffic, would starve. The 1024-wide and 1281-1792-wide outputs are
     the exception, where a 16-row tile keeps enough blocks in flight to beat every taller one. At 512 rows
     the tile height is already bought (four M tiles), so the output width and the reduction length decide.
     The boundaries are measured, not derived: re-fit them with `python -m bench.benchmark_scaled_mm_hip
@@ -65,14 +66,19 @@ def select_scaled_mm_config(
         return _TILE_32x64 if N >= 8192 else _TILE_16x64
     if M <= 256:
         # Past 128 rows the 64x128 tile is the pick (1.3-1.4x the 64-wide one), except over a long contraction
-        # where the 32x64 tile's extra blocks still win.
-        return _TILE_32x64 if N <= 4096 and K >= 8192 else _TILE_64x128
+        # where the 32x64 tile's extra blocks still win, or a wide-enough N where the 128x256 tile has the
+        # better block/weight-traffic balance.
+        if N <= 4096 and K >= 8192:
+            return _TILE_32x64
+        if M > 224 and 2048 <= N <= 4096 and K <= 4096:
+            return _TILE_16x256_U2
+        return _TILE_64x128
     if M <= 512:
         if N <= 2560:
-            return _TILE_64x128
+            return _TILE_128x256 if N >= 2048 else _TILE_64x128
         if N <= 6144:
             if K <= 8192:
-                return _TILE_64x128
+                return _TILE_128x256 if N < 6144 else _TILE_64x128
             return _TILE_128x128 if K <= 16384 else _TILE_128x256
         return _TILE_64x128 if N <= 12288 else _TILE_128x256
     if N <= 1024:
@@ -84,7 +90,7 @@ def select_scaled_mm_config(
     if N <= 1280:
         return _TILE_64x128
     if N <= 2560 and K <= 2048 and M <= 4096:
-        return _TILE_128x256_TALL
+        return _TILE_128x128_U4
     if N <= 4096 or N * K <= _WEIGHT_L2_SMALL_BYTES:
         return _TILE_64x128
     return _TILE_128x256

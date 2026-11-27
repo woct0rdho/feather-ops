@@ -14,6 +14,8 @@
 #pragma clang diagnostic pop
 #endif
 
+#include "feather_tiles.h"
+
 #include <cstdint>
 #include <optional>
 
@@ -38,7 +40,8 @@ template <int kBlockWarpsM,
           int kRepeatM,
           int kRepeatN,
           bool kEnableAWsgr,
-          bool kEnableBPrefetch>
+          bool kEnableBPrefetch,
+          bool kTailFree>
 __global__ void mm_fp16_kernel(
     const half* __restrict__ const a,
     const half* __restrict__ const b_prepacked,
@@ -47,7 +50,9 @@ __global__ void mm_fp16_kernel(
     const int64_t M,
     const int64_t N,
     const int64_t K,
-    const int has_bias)
+    const int has_bias,
+    const int group_m,
+    const int group_n)
 {
     constexpr int kBlockM = kWmmaM * kBlockWarpsM * kRepeatM;
     constexpr int kBlockN = kWmmaN * kBlockWarpsN * kRepeatN;
@@ -76,8 +81,28 @@ __global__ void mm_fp16_kernel(
     };
     __shared__ __align__(16) SharedStorage sh;
 
-    const int block_m = static_cast<int>(blockIdx.y) * kBlockM;
-    const int block_n = static_cast<int>(blockIdx.x) * kBlockN;
+    // 2D block order: a `group_m x group_n` tile of blocks is visited before moving to the next tile,
+    // so the A panel of the group_m M blocks and the B panel of the group_n N blocks both stay in L2
+    // across the group. group_m == group_n == 1 is the original N-fastest (A-reuse) order.
+    const int num_m_blocks = static_cast<int>((M + kBlockM - 1) / kBlockM);
+    const int num_n_blocks = static_cast<int>((N + kBlockN - 1) / kBlockN);
+    const int gm = group_m > 0 ? group_m : 1;
+    const int gn = group_n > 0 ? group_n : 1;
+    const int num_n_groups = (num_n_blocks + gn - 1) / gn;
+    const int bids_per_group = gm * gn;
+    const int group_id = static_cast<int>(blockIdx.x) / bids_per_group;
+    const int in_group = static_cast<int>(blockIdx.x) - group_id * bids_per_group;
+    const int group_m_idx = group_id / num_n_groups;
+    const int group_n_idx = group_id - group_m_idx * num_n_groups;
+    const int m_block_idx = group_m_idx * gm + (in_group % gm);
+    const int n_block_idx = group_n_idx * gn + (in_group / gm);
+    if (m_block_idx >= num_m_blocks || n_block_idx >= num_n_blocks) return;
+    const int block_m = m_block_idx * kBlockM;
+    const int block_n = n_block_idx * kBlockN;
+    // Rows of this block that exist. The masked path clamps A to the last valid row and drops the rest in
+    // the epilogue. The tail-free path is exactly the old full tile.
+    const int m_rows = kTailFree ? kBlockM : static_cast<int>(min(static_cast<int64_t>(kBlockM), M - block_m));
+    const int64_t m_clamp_row = M - 1;
 
     const int tid = static_cast<int>(threadIdx.x);
     constexpr int kThreads = kWaveSize * kBlockWarpsM * kBlockWarpsN;
@@ -128,8 +153,10 @@ __global__ void mm_fp16_kernel(
             const int k0 = vec_idx / kBlockM;
             const int m_phys = vec_idx % kBlockM;
 
-            const int64_t a_row = block_m + m_phys;
-            const int64_t a_k = kk + k0 * kK1; // Start K position for this K0 slice
+            const int64_t a_row = kTailFree ? (block_m + m_phys)
+                                            : ((m_phys < m_rows) ? (block_m + m_phys) : m_clamp_row);
+            const int64_t a_k_raw = kk + k0 * kK1; // Start K position for this K0 slice
+            const int64_t a_k = kTailFree ? a_k_raw : (a_k_raw < K ? a_k_raw : (K - kK1));
             const half* __restrict__ const a_src = a + a_row * K + a_k;
 
             half* __restrict__ const sh_a_dst = sh_a_row_ptr(stage, k0, m_phys);
@@ -154,7 +181,8 @@ __global__ void mm_fp16_kernel(
             const int k0 = vec_idx / kBlockN;
             const int n_phys = vec_idx % kBlockN;
 
-            const int64_t b_col = block_n + n_phys;
+            const int64_t b_col = kTailFree ? static_cast<int64_t>(block_n + n_phys)
+                                            : min(static_cast<int64_t>(block_n + n_phys), N - 1);
             const int64_t b_k = kk + k0 * kK1;
 
             // The python prepack stores B in (K/8, N, 8) with logical N order.
@@ -170,7 +198,8 @@ __global__ void mm_fp16_kernel(
         const int k0 = vec_idx / kBlockN;
         const int n_phys = vec_idx % kBlockN;
 
-        const int64_t b_col = block_n + n_phys;
+        const int64_t b_col = kTailFree ? static_cast<int64_t>(block_n + n_phys)
+                                        : min(static_cast<int64_t>(block_n + n_phys), N - 1);
         const int64_t b_k = kk + k0 * kK1;
         const half* __restrict__ const b_src = b_prepacked + b_k * N + b_col * kBStrideK1;
         return *reinterpret_cast<const uint4*>(b_src);
@@ -186,7 +215,7 @@ __global__ void mm_fp16_kernel(
 
     // Pipeline setup
     constexpr int kChunkK = kWmmaK * kUnrollK;
-    const int total_chunks = static_cast<int>(K / kChunkK);
+    const int total_chunks = static_cast<int>((K + kChunkK - 1) / kChunkK);
 
     // WMMA compute lambda for one sub-iteration (one stage).
     // Register-tiling: load all B fragments once, then iterate rm with A loads.
@@ -267,7 +296,7 @@ __global__ void mm_fp16_kernel(
         if constexpr (kEnableBPrefetch) {
             static_assert(kUnrollK == 2 || kUnrollK == 4);
             static_assert(kBVecsPerThread >= 1 && kBVecsPerThread <= 4);
-            static_assert(kBVecs == kBVecsPerThread * kThreads);
+            static_assert(kBVecs <= kBVecsPerThread * kThreads);
 
             struct BPrefetchStage {
                 uint4 v0;
@@ -276,18 +305,32 @@ __global__ void mm_fp16_kernel(
                 uint4 v3;
             };
 
+            const auto load_prefetch_vec = [&](uint4& dst, const int idx, const int64_t kk) -> void {
+                if (idx < kBVecs) {
+                    dst = load_b_global_vec(idx, kk);
+                }
+            };
+
             const auto load_prefetch_stage = [&](BPrefetchStage& dst, const int64_t kk) -> void {
-                if constexpr (kBVecsPerThread >= 1) dst.v0 = load_b_global_vec(tid, kk);
-                if constexpr (kBVecsPerThread >= 2) dst.v1 = load_b_global_vec(tid + kThreads, kk);
-                if constexpr (kBVecsPerThread >= 3) dst.v2 = load_b_global_vec(tid + 2 * kThreads, kk);
-                if constexpr (kBVecsPerThread >= 4) dst.v3 = load_b_global_vec(tid + 3 * kThreads, kk);
+                if constexpr (kBVecsPerThread >= 1) load_prefetch_vec(dst.v0, tid, kk);
+                if constexpr (kBVecsPerThread >= 2) load_prefetch_vec(dst.v1, tid + kThreads, kk);
+                if constexpr (kBVecsPerThread >= 3) load_prefetch_vec(dst.v2, tid + 2 * kThreads, kk);
+                if constexpr (kBVecsPerThread >= 4) load_prefetch_vec(dst.v3, tid + 3 * kThreads, kk);
             };
 
             const auto store_prefetch_stage = [&](const int stage, const BPrefetchStage& src) -> void {
-                if constexpr (kBVecsPerThread >= 1) store_b_lds_vec(stage, tid, src.v0);
-                if constexpr (kBVecsPerThread >= 2) store_b_lds_vec(stage, tid + kThreads, src.v1);
-                if constexpr (kBVecsPerThread >= 3) store_b_lds_vec(stage, tid + 2 * kThreads, src.v2);
-                if constexpr (kBVecsPerThread >= 4) store_b_lds_vec(stage, tid + 3 * kThreads, src.v3);
+                if constexpr (kBVecsPerThread >= 1) {
+                    if (tid < kBVecs) store_b_lds_vec(stage, tid, src.v0);
+                }
+                if constexpr (kBVecsPerThread >= 2) {
+                    if (tid + kThreads < kBVecs) store_b_lds_vec(stage, tid + kThreads, src.v1);
+                }
+                if constexpr (kBVecsPerThread >= 3) {
+                    if (tid + 2 * kThreads < kBVecs) store_b_lds_vec(stage, tid + 2 * kThreads, src.v2);
+                }
+                if constexpr (kBVecsPerThread >= 4) {
+                    if (tid + 3 * kThreads < kBVecs) store_b_lds_vec(stage, tid + 3 * kThreads, src.v3);
+                }
             };
 
             BPrefetchStage b_stage0_prefetch;
@@ -368,6 +411,9 @@ __global__ void mm_fp16_kernel(
                 const int tile_n = warp_n + rn * kBlockWarpsN;
                 const int64_t tile_m_base = block_m + tile_m * kWmmaM;
                 const int64_t tile_n_base = block_n + tile_n * kWmmaN;
+                if constexpr (!kTailFree) {
+                    if (tile_m_base >= M || tile_n_base >= N) continue;
+                }
 
                 // Step 1: Write acc to LDS in column-major order (WMMA layout)
                 // Each thread writes 8 values to one column
@@ -394,6 +440,9 @@ __global__ void mm_fp16_kernel(
 
                 const int64_t out_row = tile_m_base + read_row;
                 const int64_t out_col = tile_n_base + read_col_base;
+                if constexpr (!kTailFree) {
+                    if (out_row >= M || out_col >= N) continue;
+                }
 
                 half* __restrict__ const out_ptr = c + out_row * N + out_col;
                 half* __restrict__ const h = sh_c + read_row_phys * kCStride + read_col_base;
@@ -485,6 +534,74 @@ constexpr bool should_enable_b_prefetch_by_heuristic(
     return false;
 }
 
+template <typename Config, bool kAWsgr, bool kBPrefetch, bool kTailFree>
+void launch_mm_fp16_kernel(
+    const half* const a,
+    const half* const b_prepacked,
+    const half* const bias,
+    half* const c,
+    const int64_t M,
+    const int64_t N,
+    const int64_t K,
+    const int has_bias,
+    hipStream_t stream)
+{
+    constexpr int kBlockM = kWmmaM * Config::kBlockWarpsM * Config::kRepeatM;
+    constexpr int kBlockN = kWmmaN * Config::kBlockWarpsN * Config::kRepeatN;
+    constexpr int kThreadsPerBlock = kWaveSize * Config::kBlockWarpsM * Config::kBlockWarpsN;
+    const int num_m_blocks = static_cast<int>((M + kBlockM - 1) / kBlockM);
+    const int num_n_blocks = static_cast<int>((N + kBlockN - 1) / kBlockN);
+    const int64_t weight_bytes = N * K * 2;
+
+    // A 2D group keeps both panels resident: gm*block_m*K*2 bytes of A and gn*block_n*K*2 bytes of B.
+    // The measured default is the original N-fastest order: it keeps the A panel hot and is faster on
+    // almost every cell. The exception is a weight large enough that a B panel is the thing worth
+    // reusing across M blocks. The weight-streaming cells are the only place the group paid.
+    int group_m = 1;
+    int group_n = 1;
+    if (M <= 512 && num_m_blocks > 1 && weight_bytes >= (512 << 20)) {
+        group_m = 8;
+        group_n = 1;
+    }
+
+    const int num_m_groups = (num_m_blocks + group_m - 1) / group_m;
+    const int num_n_groups = (num_n_blocks + group_n - 1) / group_n;
+    const int grid_blocks = num_m_groups * num_n_groups * group_m * group_n;
+    const dim3 block(kThreadsPerBlock, 1, 1);
+    const dim3 grid(static_cast<uint32_t>(grid_blocks), 1, 1);
+    hipLaunchKernelGGL(
+        (mm_fp16_kernel<Config::kBlockWarpsM, Config::kBlockWarpsN, Config::kUnrollK, Config::kRepeatM,
+                        Config::kRepeatN, kAWsgr, kBPrefetch, kTailFree>),
+        grid, block, 0, stream,
+        a, b_prepacked, bias, c,
+        M, N, K,
+        has_bias,
+        group_m,
+        group_n);
+}
+
+template <typename Config, bool kAWsgr, bool kBPrefetch>
+void launch_mm_fp16_variant(
+    const half* const a,
+    const half* const b_prepacked,
+    const half* const bias,
+    half* const c,
+    const int64_t M,
+    const int64_t N,
+    const int64_t K,
+    const int has_bias,
+    const bool tail_free,
+    hipStream_t stream)
+{
+    if (tail_free) {
+        launch_mm_fp16_kernel<Config, kAWsgr, kBPrefetch, true>(
+            a, b_prepacked, bias, c, M, N, K, has_bias, stream);
+    } else {
+        launch_mm_fp16_kernel<Config, kAWsgr, kBPrefetch, false>(
+            a, b_prepacked, bias, c, M, N, K, has_bias, stream);
+    }
+}
+
 template <typename Config>
 void launch_mm_fp16_configured(
     const half* const a,
@@ -497,55 +614,29 @@ void launch_mm_fp16_configured(
     const int has_bias,
     hipStream_t stream)
 {
-    constexpr int kBlockWarpsM = Config::kBlockWarpsM;
-    constexpr int kBlockWarpsN = Config::kBlockWarpsN;
-    constexpr int kUnrollK = Config::kUnrollK;
-    constexpr int kRepeatM = Config::kRepeatM;
-    constexpr int kRepeatN = Config::kRepeatN;
-    constexpr int kBlockM = kWmmaM * kBlockWarpsM * kRepeatM;
-    constexpr int kBlockN = kWmmaN * kBlockWarpsN * kRepeatN;
+    constexpr int kBlockM = kWmmaM * Config::kBlockWarpsM * Config::kRepeatM;
+    constexpr int kBlockN = kWmmaN * Config::kBlockWarpsN * Config::kRepeatN;
+    constexpr int kChunkK = kWmmaK * Config::kUnrollK;
 
     const bool enable_a_wsgr = should_enable_a_wsgr_by_heuristic<Config>(M);
     const bool enable_b_prefetch = should_enable_b_prefetch_by_heuristic<Config>(M, N, K);
-
-    constexpr int kThreadsPerBlock = kWaveSize * kBlockWarpsM * kBlockWarpsN;
-    const dim3 block(kThreadsPerBlock, 1, 1);
-    const dim3 grid(static_cast<uint32_t>(N / kBlockN), static_cast<uint32_t>(M / kBlockM), 1);
+    const bool tail_free = M % kBlockM == 0 && N % kBlockN == 0 && K % kChunkK == 0;
 
     if (enable_a_wsgr) {
         if (enable_b_prefetch) {
-            hipLaunchKernelGGL(
-                (mm_fp16_kernel<kBlockWarpsM, kBlockWarpsN, kUnrollK, kRepeatM, kRepeatN, true, true>),
-                grid, block, 0, stream,
-                a, b_prepacked, bias, c,
-                M, N, K,
-                has_bias);
+            launch_mm_fp16_variant<Config, true, true>(a, b_prepacked, bias, c, M, N, K, has_bias, tail_free, stream);
         } else {
-            hipLaunchKernelGGL(
-                (mm_fp16_kernel<kBlockWarpsM, kBlockWarpsN, kUnrollK, kRepeatM, kRepeatN, true, false>),
-                grid, block, 0, stream,
-                a, b_prepacked, bias, c,
-                M, N, K,
-                has_bias);
+            launch_mm_fp16_variant<Config, true, false>(a, b_prepacked, bias, c, M, N, K, has_bias, tail_free, stream);
         }
     } else {
         if (enable_b_prefetch) {
-            hipLaunchKernelGGL(
-                (mm_fp16_kernel<kBlockWarpsM, kBlockWarpsN, kUnrollK, kRepeatM, kRepeatN, false, true>),
-                grid, block, 0, stream,
-                a, b_prepacked, bias, c,
-                M, N, K,
-                has_bias);
+            launch_mm_fp16_variant<Config, false, true>(a, b_prepacked, bias, c, M, N, K, has_bias, tail_free, stream);
         } else {
-            hipLaunchKernelGGL(
-                (mm_fp16_kernel<kBlockWarpsM, kBlockWarpsN, kUnrollK, kRepeatM, kRepeatN, false, false>),
-                grid, block, 0, stream,
-                a, b_prepacked, bias, c,
-                M, N, K,
-                has_bias);
+            launch_mm_fp16_variant<Config, false, false>(a, b_prepacked, bias, c, M, N, K, has_bias, tail_free, stream);
         }
     }
 }
+
 
 extern "C" bool launch_mm_fp16(
     const half* const a,
@@ -579,38 +670,9 @@ extern "C" bool launch_mm_fp16(
         return false;
     };
 
-    // Autotune configs
-    // Format: (warps_m, warps_n, unroll_k, repeat_m, repeat_n)
-    return
-        try_launch(ConfigTag<1, 1, 2, 1, 2>{}) ||
-        try_launch(ConfigTag<1, 1, 4, 1, 2>{}) ||
-        try_launch(ConfigTag<1, 2, 2, 1, 2>{}) ||
-        try_launch(ConfigTag<1, 2, 4, 1, 2>{}) ||
-        try_launch(ConfigTag<1, 4, 2, 1, 2>{}) ||
-        try_launch(ConfigTag<1, 4, 4, 1, 2>{}) ||
-        try_launch(ConfigTag<1, 8, 2, 1, 2>{}) ||
-        try_launch(ConfigTag<1, 8, 4, 1, 2>{}) ||
-        try_launch(ConfigTag<1, 1, 2, 2, 2>{}) ||
-        try_launch(ConfigTag<1, 1, 4, 2, 2>{}) ||
-        try_launch(ConfigTag<1, 1, 2, 4, 4>{}) ||
-        try_launch(ConfigTag<1, 1, 4, 4, 4>{}) ||
-        try_launch(ConfigTag<1, 2, 2, 2, 2>{}) ||
-        try_launch(ConfigTag<1, 2, 4, 2, 2>{}) ||
-        try_launch(ConfigTag<2, 1, 2, 2, 2>{}) ||
-        try_launch(ConfigTag<2, 1, 4, 2, 2>{}) ||
-        try_launch(ConfigTag<1, 4, 2, 4, 2>{}) ||
-        try_launch(ConfigTag<1, 4, 4, 4, 2>{}) ||
-        try_launch(ConfigTag<1, 8, 2, 8, 2>{}) ||
-        try_launch(ConfigTag<1, 8, 4, 8, 2>{}) ||
-        try_launch(ConfigTag<2, 2, 2, 4, 4>{}) ||
-        try_launch(ConfigTag<2, 2, 4, 4, 4>{}) ||
-        try_launch(ConfigTag<2, 4, 2, 4, 2>{}) ||
-        try_launch(ConfigTag<2, 4, 4, 4, 2>{}) ||
-        try_launch(ConfigTag<2, 4, 2, 4, 4>{}) ||
-        try_launch(ConfigTag<2, 4, 4, 4, 4>{}) ||
-        try_launch(ConfigTag<4, 2, 2, 2, 4>{}) ||
-        try_launch(ConfigTag<4, 2, 4, 2, 4>{}) ||
-        false;
+#define FEATHER_TRY_MM_FP16_TILE(m, n, u, rm, rn) || try_launch(ConfigTag<m, n, u, rm, rn>{})
+    return false FEATHER_MM_FP16_TILES(FEATHER_TRY_MM_FP16_TILE);
+#undef FEATHER_TRY_MM_FP16_TILE
 }
 
 #ifndef NO_PYTORCH
@@ -643,8 +705,10 @@ void mm_fp16(
     const int64_t M = a.size(0);
     const int64_t K = a.size(1);
     const int64_t N = b_prepacked.size(1);
+    const int64_t k_pad = ((K + 127) / 128) * 128;
     STD_TORCH_CHECK(K % kWmmaK == 0, "K must be divisible by 16");
-    STD_TORCH_CHECK(b_prepacked.size(0) == K / 8, "b_prepacked.shape[0] must equal K/8 (", K / 8, ")");
+    STD_TORCH_CHECK(N % kWmmaN == 0, "N must be divisible by 16");
+    STD_TORCH_CHECK(b_prepacked.size(0) == k_pad / 8, "b_prepacked.shape[0] must equal K_pad/8 (", k_pad / 8, ")");
     STD_TORCH_CHECK(b_prepacked.size(2) == 8, "b_prepacked.shape[2] must be 8");
     STD_TORCH_CHECK(c.size(0) == M, "c.shape[0] must equal M");
     STD_TORCH_CHECK(c.size(1) == N, "c.shape[1] must equal N");
@@ -684,13 +748,6 @@ void mm_fp16(
     STD_TORCH_CHECK(is_aligned_16(a_ptr), "a data pointer must be 16-byte aligned");
     STD_TORCH_CHECK(is_aligned_16(b_ptr), "b_prepacked data pointer must be 16-byte aligned");
     STD_TORCH_CHECK(is_aligned_16(c_ptr), "c data pointer must be 16-byte aligned");
-
-    const int64_t block_m = kWmmaM * block_warps_m * repeat_m;
-    const int64_t block_n = kWmmaN * block_warps_n * repeat_n;
-    const int64_t chunk_k = kWmmaK * unroll_k;
-    STD_TORCH_CHECK(M % block_m == 0, "M (", M, ") must be divisible by kBlockM (", block_m, ")");
-    STD_TORCH_CHECK(N % block_n == 0, "N (", N, ") must be divisible by kBlockN (", block_n, ")");
-    STD_TORCH_CHECK(K % chunk_k == 0, "K (", K, ") must be divisible by kChunkK (", chunk_k, ")");
 
     const int64_t threads_per_block = kWaveSize * block_warps_m * block_warps_n;
     STD_TORCH_CHECK(threads_per_block <= 1024, "Block size exceeds HIP thread-per-block limit");

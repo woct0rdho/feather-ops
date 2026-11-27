@@ -13,6 +13,7 @@ from .int8_convrot import (
     quantize_convrot_weight,
     unpack_int8_weight,
 )
+from .mm_fp16 import mm_fp16_hip, prepack_b_for_mm_fp16
 from .scaled_mm import scaled_mm_hip
 
 __all__ = [
@@ -22,6 +23,8 @@ __all__ = [
     "convrot_int8_linear",
     "dequantize_convrot_weight",
     "int8_scaled_mm",
+    "mm_fp16_hip",
+    "prepack_b_for_mm_fp16",
     "prepack_conv2d_weight_3x3",
     "prepack_int8_weight",
     "quantize_convrot_activation",
