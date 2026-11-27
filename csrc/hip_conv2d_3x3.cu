@@ -228,10 +228,9 @@ __global__ __launch_bounds__(kWaveSize * kWarpsM * kWarpsN) void conv3x3_kernel(
         }
     };
 
-    // Pair staging (kPairLoads): columns 1..kBlockN are staged as even-aligned pixel pairs, one
-    // 32-bit load per (channel, pixel pair) instead of one 16-bit load per (channel, pixel), i.e.
-    // half the VMEM instructions and ~10 fewer VGPRs. The two halo columns stay scalar, and an odd
-    // W (only reachable through an explicit tile) falls back to the scalar path.
+    // Pair staging (kPairLoads): columns 1..kBlockN are staged as even-aligned pixel pairs, one 32-bit
+    // load per (channel, pixel pair) instead of two 16-bit loads. The two halo columns stay scalar, and
+    // an odd W (only reachable through an explicit tile) falls back to the scalar path.
     constexpr int kPairsPerRow = kBlockN / 2;
     constexpr int kPairVecs = 2 * kHaloRows * kPairsPerRow;
     constexpr int kPairVecsPerThread = (kPairVecs + kThreads - 1) / kThreads;
@@ -332,7 +331,6 @@ __global__ __launch_bounds__(kWaveSize * kWarpsM * kWarpsN) void conv3x3_kernel(
         }
     };
 
-    // the nine taps of one 16-channel group
     // One WMMA k-step is 16 channels: the two 8-channel LDS planes of a (tap, n) pair.
     const auto compute_group = [&]() -> void {
         #pragma unroll
@@ -509,9 +507,8 @@ bool launch_one(
 
 } // namespace
 
-// A tile is (warps_m, warps_n, repeat_m, repeat_n, rows). The first instantiation that matches wins.
-// `prefetch` and the dtype are runtime choices so the caller (and therefore the tuning heuristic and the
-// benchmark) decides them per call instead of the kernel deciding for it.
+// A tile is (warps_m, warps_n, repeat_m, repeat_n, rows). The first matching instantiation is used.
+// `prefetch` and the dtype are runtime choices.
 struct ConvArgs {
     const void* x;
     const void* wp;

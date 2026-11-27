@@ -8,13 +8,13 @@ already-transposed fp16 weight. `--tiles` and `--fp8-tiles` add explicit tile pr
 find the best tile on the same cell.
 
 Usage:
-    python -m bench.benchmark_mm_fp16
-    python -m bench.benchmark_mm_fp16 --groups ladder-wide,krea2
-    python -m bench.benchmark_mm_fp16 --tiles                 # all fp16 tiles
-    python -m bench.benchmark_mm_fp16 --tiles 1,8,2,8,2       # one fp16 tile
-    python -m bench.benchmark_mm_fp16 --fp8-tiles             # all fp8 tiles as control candidates
-    python -m bench.benchmark_mm_fp16 --square                # N^3 regression guard
-    python -m bench.benchmark_mm_fp16 --cells "4112,6144,6144;512,2048,2048"
+    python -m bench.benchmark_mm_hip_fp16
+    python -m bench.benchmark_mm_hip_fp16 --groups ladder-wide,krea2
+    python -m bench.benchmark_mm_hip_fp16 --tiles                 # all fp16 tiles
+    python -m bench.benchmark_mm_hip_fp16 --tiles 1,8,2,8,2       # one fp16 tile
+    python -m bench.benchmark_mm_hip_fp16 --fp8-tiles             # all fp8 tiles as control candidates
+    python -m bench.benchmark_mm_hip_fp16 --square                # N^3 regression guard
+    python -m bench.benchmark_mm_hip_fp16 --cells "4112,6144,6144;512,2048,2048"
 """
 
 import argparse

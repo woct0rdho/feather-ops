@@ -11,7 +11,7 @@ ATOL = {
     torch.bfloat16: 16.0,
 }
 
-# Model cells (forward) plus the tail shapes the kernel now owns: odd M, M smaller than a tile, and
+# Model cells (forward) plus the tail shapes: odd M, M smaller than a tile, and
 # N/K that are 16-aligned but not tile-aligned.
 SHAPES = [
     (1, 128, 128),
@@ -26,7 +26,7 @@ SHAPES = [
     (2048, 1024, 5120),
 ]
 
-# One shape with a tail in every axis, cheap enough to sweep the whole tile list.
+# One shape with a tail in every axis, cheap enough to cover the whole tile list.
 TAIL_SHAPE = (67, 272, 304)
 
 DTYPES = [(torch.float8_e5m2, torch.float16), (torch.float8_e5m2, torch.bfloat16), (torch.float8_e4m3fn, torch.bfloat16)]
@@ -79,7 +79,7 @@ def test_scale_and_bias_are_optional():
     assert max_abs <= ATOL[torch.float16]
 
 
-def test_heuristic_matches_a_measured_tile():
+def test_heuristic_matches_an_instantiated_tile():
     """The heuristic must return a tile that is actually instantiated and correct for the shape."""
     a = _tensor((4112, 1152), torch.bfloat16)
     b_prepacked = prepack_b_for_scaled_mm(_tensor((1152, 1152), torch.float8_e5m2))

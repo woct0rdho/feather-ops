@@ -399,7 +399,6 @@ void mm_hipblaslt_fp16(
                 auto algo = candidate.algo;
                 if(initialize_if_supported(algo))
                 {
-                    // Warmup
                     bool warmup_failed = false;
                     for (int i = 0; i < 3; ++i) {
                         if (gemm.run(stream) != HIPBLAS_STATUS_SUCCESS) {
@@ -415,7 +414,6 @@ void mm_hipblaslt_fp16(
                     }
 
                     if (warmup_failed) {
-                        // Clear all pending errors
                         while (hipGetLastError() != hipSuccess) {}
                         continue;
                     }
@@ -435,7 +433,7 @@ void mm_hipblaslt_fp16(
                     check_hip(hipEventRecord(stop, stream), "hipEventRecord");
 
                     if (hipEventSynchronize(stop) != hipSuccess) {
-                        (void)hipGetLastError(); // Clear any pending errors
+                        (void)hipGetLastError();
                         continue;
                     }
 

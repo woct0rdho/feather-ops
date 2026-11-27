@@ -1,9 +1,9 @@
 """The shared benchmark shape grid: one cell table for every GEMM kernel in this repo.
 
 A cell is `(M, N_w, K_w)`: `M` activation rows, and a weight of `N_w` outputs over `K_w` inputs, i.e. the same
-orientation as the prepacked weights (fp8 `(K/16, N, 16)`, int8 `[N, K]` micro-tiles). Both kernels run these
-cells: the fp8 one forwards only, the int8 one in both directions (the backward contracts `N_w`, so its output
-is `K_w`).
+orientation as the prepacked weights (fp8 `(K/16, N, 16)`, int8 `[N, K]` micro-tiles). The fp8 and fp16
+kernels run these cells forwards. The int8 kernel runs both directions (the backward contracts `N_w`, so
+its output is `K_w`).
 
 The grid is a deliberate sample, not a cross product. It has three jobs:
 - Generalize to the workload. Every model family in `input_shapes_tn.md` contributes at least two of its
@@ -18,11 +18,9 @@ The grid is a deliberate sample, not a cross product. It has three jobs:
   16 text rows, hence 1040 / 2320 / 4112 / 6416 / 9232 / 16400.
 - Hit the regimes the plans say are special. Each group's cells are annotated with the regime they exist
   for: `M <= 256` launch-fill, 512-row text contexts, 5251/25343 ragged rows against their aligned
-  neighbours, outputs past 16384, contractions past 8192, and the two weight-streaming cells (248320- and
-  96768-wide) where the kernel is at the DRAM roof.
+  neighbours, outputs past 16384, contractions past 8192, and the two weight-streaming cells.
 
-Budget: about 100 cells. The previous table was 139 (fp8) and 68 (int8) from two different lists with 52 cells
-in common, so the shared grid is smaller than either and both benches got faster.
+The grid is about 100 cells.
 """
 
 # 16x-VAE token counts for the image sizes the ladder covers, plus the 16 packed text rows.
@@ -44,7 +42,7 @@ GROUPS: dict[str, list[tuple[int, int, int]]] = {
     # 1280-wide output at a short contraction, which no other family has.
     "sdxl": [(1024, 1280, 1280), (1024, 10240, 1280), (2304, 1280, 1280), (2304, 10240, 1280), (4096, 1280, 5120), (9216, 1280, 5120), (4096, 5120, 1280)],
     # Anima: the 512-row and 4096/9216-row bands, wide and narrow outputs, and a 1024-wide output over a long
-    # contraction (its weakest real cell).
+    # contraction.
     "anima": [(512, 1024, 1024), (512, 2048, 1024), (4096, 2048, 2048), (4096, 8192, 2048), (4096, 2048, 8192), (9216, 2048, 2048), (9216, 8192, 2048), (4096, 1024, 4096)],
     # Qwen-Image 1: 16-row text band, 4096/9216 image bands, and the 18432-wide MLP.
     "qwen21": [(4096, 3072, 3072), (4096, 12288, 3072), (4096, 3072, 12288), (9216, 18432, 3072)],
@@ -86,7 +84,7 @@ GROUPS: dict[str, list[tuple[int, int, int]]] = {
     "text-16": [(16, 3072, 3072)],
     "pad-256": [(192, 2560, 2560), (256, 2560, 2560), (192, 12288, 4096), (256, 12288, 4096), (256, 4096, 4096)],
     "text-1152": [(512, 1152, 1152), (2048, 1152, 1152), (2048, 1152, 4304), (2048, 4304, 1152), (4096, 3456, 1152)],
-    # Weight streaming at the DRAM roof: the 32B text encoder's vocabulary projection and H3's adaln_proj.
+    # Weight streaming: the 32B text encoder's vocabulary projection and H3's adaln_proj.
     "weight-stream": [(512, 248320, 4096), (1, 96768, 2688)],
 }
 

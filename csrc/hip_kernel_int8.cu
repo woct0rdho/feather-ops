@@ -126,8 +126,7 @@ __global__ __launch_bounds__(kWaveSize * kWarpsM * kWarpsN) void int8_scaled_mm_
     };
     __shared__ __align__(16) SharedStorage sh;
 
-    // Traversal: output tiles fastest (blockIdx.x), so all output tiles of one M tile run together and its A
-    // panel stays in L2. Grouping M tiles instead (to reuse each B panel) measured within noise on every cell.
+    // Output tiles are traversed fastest so one M tile's A panel stays in L2.
     const int block_m = m_base + static_cast<int>(blockIdx.y) * kBlockM;
     const int block_n = static_cast<int>(blockIdx.x) * kBlockN;
 
@@ -431,11 +430,10 @@ extern "C" bool launch_int8_scaled_mm(
     const int output_dtype,
     hipStream_t stream)
 {
-    // A tile that does not divide M does ceil() worth of MMA work, so the rows that do not fill one get their
-    // own launch with a short tile: 5.8% of a 4112-row cell is otherwise dead MMA work (4112 = 16x256 + 16).
+    // A tile that does not divide M does ceil() worth of MMA work, so the remainder gets its own short launch.
     constexpr int kTailWarpsM = 1;
     constexpr int kTailRepeatM = 4;
-    constexpr int kTailRepeatN = 2;  // 8 register tiles: the remainder is bandwidth bound, not MMA bound
+    constexpr int kTailRepeatN = 2;
     constexpr int kTailBlockM = kWmmaM * kTailWarpsM * kTailRepeatM;
 
     const auto launch_tag = [&](auto tag, const int64_t m_base, const int64_t rows) {
@@ -589,10 +587,8 @@ STABLE_TORCH_LIBRARY_IMPL(feather_ops, CUDA, m)
 // Activation quantizer for the ConvRot format.
 //
 // The int8 GEMM above consumes per-row int8 activations in the rotated basis, so a training step needs
-// `q = round((x . H) / scale)` with a per-row scale over the whole row. Done as two torch/Triton passes
-// (a block-diagonal bf16 matmul, then a row-wise quantize) that is 7 bytes of traffic per element and
-// 2*M*K*group_size flops. Done here it is one pass with the row resident in LDS, and the rotation is the
-// radix-4 decomposition of H = h4^(x)k rather than a matmul:
+// `q = round((x . H) / scale)` with a per-row scale. This is one pass with the row resident in LDS, and
+// the rotation is the radix-4 decomposition of H = h4^(x)k rather than a matmul:
 //
 //   y[d] = sum(a) - 2 * a[3 - d]        per 4-element block, one stage per index digit
 //
@@ -703,10 +699,8 @@ __device__ __forceinline__ void radix4_wave(float (&v)[kQuantPerLane], const int
     }
 }
 
-// Four rounded int8 codes packed into one dword: two saturating i32->i16 packs and one byte permute, instead
-// of four shifts, four masks and three ors. The scale keeps the reference recipe (`amax / 127`), so the codes
-// are clamped - dropping the clamp by scaling to 1/127.5 like ~/sageattention-autotune was measured to be
-// free either way (the pass is latency bound) and it perturbs the codes relative to that recipe.
+// Four rounded int8 codes packed into one dword: two saturating i32->i16 packs and one byte permute,
+// instead of four shifts, four masks and three ors. The scale keeps the reference recipe (`amax / 127`).
 constexpr float kInt8MaxCode = 127.0f;
 
 __device__ __forceinline__ int round_clamped_int8(const float v, const float inv_divisor) {
@@ -766,16 +760,14 @@ __device__ __forceinline__ void produce_group(
 }
 
 // One row per block. The row's 256-value groups are spread over the block's waves (one group per wave per
-// round), so the block is as wide as the row. The rotation itself stays in registers (see `radix4_wave`), so
-// the only LDS the block needs is the bf16 row buffer of the staged path - which is why the wave count no
-// longer depends on the row width and a 16384-wide row runs at the same occupancy as a 1024-wide one.
-// The finished group is rounded into the bf16 row, which is where the max and the quantize pass read it from.
-// A group's rotation stays inside its own wave (no barrier). The row absmax is the block's only reduction.
+// round), so the block is as wide as the row. The rotation stays in registers (see `radix4_wave`), so the
+// only LDS the block needs is the bf16 row buffer of the staged path. The finished group is rounded into
+// that row, which is where the max and the quantize pass read it from. A group's rotation stays inside its
+// own wave (no barrier). The row absmax is the block's only reduction.
 //
-// kStageRow=false is the wide-row path (K > 16384, up to the 248320-wide Vocab projection of a 32B text
-// encoder): the bf16 row buffer would no longer leave room for a full block of waves, so the quantize pass
-// recomputes each group from global memory (L2-hot) instead, which keeps 32 waves and 4 workgroups per WGP.
-// The scale and the codes are identical to the staged path because both use the same producer.
+// kStageRow=false is the wide-row path: the bf16 row buffer would not leave room for a full block of waves,
+// so the quantize pass recomputes each group from global memory (L2-hot) instead. The scale and codes are
+// identical to the staged path because both use the same producer.
 template <bool kInputFp16, bool kStageRow>
 __global__ void convrot_quantize_kernel(
     const uint16_t* __restrict__ x,       // [M, K] bf16 or fp16
@@ -880,11 +872,8 @@ extern "C" bool launch_convrot_quantize(
     if (K % kQuantGroup != 0) return false;
     const int64_t groups_per_row = K / kQuantGroup;
     // The rotation runs in registers, so the only LDS a block needs is the bf16 row buffer of the staged path
-    // (K * 2 bytes). Staging costs half of the 64 KB workgroup budget while K <= 16384, which still leaves a
-    // full block of waves. Above that the quantize pass recomputes each group from global memory instead, so
-    // any K works with full occupancy. (The previous version also kept an fp32 group slot per wave and
-    // budgeted a hardcoded 32 KB of total footprint, which collapsed K >= 16384 to a single wave: 32 threads,
-    // 33 KB of LDS per block, under one resident wave per SIMD, 43 GB/s.)
+    // (K * 2 bytes). Above kMaxStagedRowBytes the quantize pass recomputes each group from global memory
+    // instead, which keeps the wave count independent of the row width.
     constexpr int64_t kWorkgroupLdsBytes = 65536;
     constexpr int64_t kStaticLdsBytes = 256;
     constexpr int64_t kMaxStagedRowBytes = 32768;

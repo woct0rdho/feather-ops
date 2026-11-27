@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """Check each instantiation's real LDS allocation against the size its source asks for.
 
-The kernel's shared storage is a union whose size is a compile-time function of the tile, but the number the
-runtime allocates comes from the code object's `group_segment_fixed_size` metadata, and the two can disagree:
-`(2,2,2,2,2)` with `prefetch` and fp16 activations was allocated 55296 B against a 6144 B union (that is
-what found the `-disable-promote-alloca-to-lds` flag in `tools/hip_flags.py`). A mismatch costs occupancy, so
-it is always a bug, either in the source or in the compiler.
+The kernel's shared storage is a union whose size is a compile-time function of the tile, but the runtime
+allocation comes from the code object's `group_segment_fixed_size` metadata. The two can disagree when the
+compiler promotes an alloca into LDS. A mismatch is always a bug, either in the source or in the compiler.
 
-Usage: `python tools/check_lds.py` (needs hipcc and ~40 s), or `python tools/check_lds.py --kernel path.cu`.
+Usage: `python tools/check_lds.py` (needs hipcc), or `python tools/check_lds.py --kernel path.cu`.
 It is not part of the test suite because it compiles the kernel.
 """
 

@@ -130,7 +130,6 @@ int main(int argc, char** argv)
     const size_t b_elems = static_cast<size_t>(k_pad) * opts.n;
     const size_t c_elems = static_cast<size_t>(opts.m) * opts.n;
 
-    // fp16: 2 bytes
     const double matrix_bytes_total = static_cast<double>(a_elems) * 2.0 +
                                       static_cast<double>(b_elems) * 2.0 +
                                       static_cast<double>(c_elems) * 2.0;

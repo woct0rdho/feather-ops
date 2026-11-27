@@ -27,24 +27,20 @@ def fp8e4m3fn_to_fp16(x: tl.tensor) -> tl.tensor:
 )
 @triton.jit
 def _scaled_mm_kernel_interior(
-    # Pointers
     a_ptr,
     b_ptr,
     scale_ptr,
     bias_ptr,
     c_ptr,
-    # Dimensions
     M: tl.constexpr,
     N: tl.constexpr,
     K: tl.constexpr,
-    # Strides
     stride_am: tl.constexpr,
     stride_ak: tl.constexpr,
     stride_bk: tl.constexpr,
     stride_bn: tl.constexpr,
     stride_cm: tl.constexpr,
     stride_cn: tl.constexpr,
-    # Metadata
     HAS_SCALE: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     BLOCK_SIZE_M: tl.constexpr,
@@ -163,17 +159,14 @@ def scaled_mm_triton(
 
     grid = lambda META: ((M // META["BLOCK_SIZE_M"]) * (N // META["BLOCK_SIZE_N"]),)
     _scaled_mm_kernel_interior[grid](
-        # Pointers
         a,
         b,
         scale,
         bias,
         c,
-        # Dimensions
         M,
         N,
         K,
-        # Strides
         a.stride(0),
         a.stride(1),
         b.stride(0),

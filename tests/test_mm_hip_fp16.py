@@ -8,7 +8,7 @@ from feather_ops.tiles import MM_FP16_TILES
 RTOL = 0.01
 ATOL = 1.0
 
-# Model cells plus the tail shapes the kernel now owns: odd M, M smaller than a tile, and N/K that
+# Model cells plus tail shapes: odd M, M smaller than a tile, and N/K that
 # are 16-aligned but not tile-aligned.
 SHAPES = [
     (1, 128, 128),
@@ -26,7 +26,7 @@ SHAPES = [
     (2048, 1024, 5120),
 ]
 
-# One shape with a tail in every axis, cheap enough to sweep the whole tile list.
+# One shape with a tail in every axis, cheap enough to cover the whole tile list.
 TAIL_SHAPE = (67, 272, 304)
 
 

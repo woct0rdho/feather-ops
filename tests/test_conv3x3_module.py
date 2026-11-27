@@ -94,10 +94,10 @@ def test_conv2d_falls_back_when_autograd_is_active():
 @pytest.mark.parametrize(
     "factory",
     [
-        lambda: nn.Conv2d(8, 16, 1),  # not 3x3
-        lambda: nn.Conv2d(8, 16, 3, stride=2, padding=0),  # stride 2
-        lambda: nn.Conv2d(8, 16, 3, padding=1, padding_mode="reflect"),  # reflect padding
-        lambda: nn.Conv2d(8, 16, 3, padding=1, groups=2),  # grouped
+        lambda: nn.Conv2d(8, 16, 1),
+        lambda: nn.Conv2d(8, 16, 3, stride=2, padding=0),
+        lambda: nn.Conv2d(8, 16, 3, padding=1, padding_mode="reflect"),
+        lambda: nn.Conv2d(8, 16, 3, padding=1, groups=2),
     ],
 )
 def test_conv2d_geometry_falls_back_bit_identically(factory):
@@ -136,7 +136,7 @@ def test_prepack_is_cached_per_weight_version(monkeypatch):
     prepacked_conv3x3(module)
     assert len(packs) == 1
     assert bias is not None and module.bias is not None
-    assert bias.dtype == module.bias.dtype and torch.equal(bias, module.bias)  # the bias is used as is
+    assert bias.dtype == module.bias.dtype and torch.equal(bias, module.bias)
 
     with torch.no_grad():
         module.weight.mul_(1.0)  # any in-place update bumps the version
@@ -169,7 +169,7 @@ def test_prepack_follows_the_build_hook():
     key = (*weight_cache_key(module.weight), x.dtype, x.device)
     packed, bias = prepacked_conv3x3(module, key=key, make=make)
     assert packed.dtype == torch.float16 and bias is not None and bias.dtype == torch.float16
-    assert torch.equal(module.weight, module.weight)  # untouched
+    assert torch.equal(module.weight, module.weight)
     out = conv3x3_prepacked(x, packed, bias)
     ref = F.conv2d(x, module.weight.to(torch.float16), module.bias.to(torch.float16), 1, 1)
     assert _rel(out, ref) < 4e-3
@@ -181,7 +181,7 @@ def test_module_cache_hits_only_for_the_same_weight_object():
     key = weight_cache_key(module.weight)
 
     first = cache.get(module, module.weight, key, lambda: (torch.zeros(1), None))
-    assert cache.get(module, module.weight, key, lambda: (torch.ones(1), None)) is first  # a hit, no rebuild
+    assert cache.get(module, module.weight, key, lambda: (torch.ones(1), None)) is first
     assert cache.peek(module) is first
 
     # a new tensor with the same shape and version is a different owner, so it misses

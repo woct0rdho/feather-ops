@@ -162,7 +162,6 @@ def test_every_table_config(cfg, transposed_b):
 @pytest.mark.parametrize(
     ("M", "N", "K", "expected_tile"),
     [
-        # a row or two: 16 rows instead of 64 keeps four times the blocks in flight
         (1, 4096, 4096, (16, 64)),
         (16, 6144, 6144, (16, 64)),
         (1024, 1152, 1152, (256, 128)),
@@ -170,18 +169,15 @@ def test_every_table_config(cfg, transposed_b):
         (4096, 8192, 2048, (256, 256)),
         (4112, 6144, 6144, (256, 256)),
         (5376, 21504, 5376, (256, 256)),
-        # mid-width outputs with a real reduction axis take the 256x256 tile
-        (5376, 5376, 7168, (256, 256)),  # H3 out_proj, +4.0% over 128x128
-        (4128, 3840, 3840, (256, 256)),  # Z-Image, +7.4%
-        (4128, 3840, 10240, (256, 256)),
-        (4112, 3072, 3072, (256, 256)),  # MOSS-Image, +4.2%
-        # ... except a power-of-two contraction at a small M (L2 aliasing with a 256-wide tile)
+        (5376, 5376, 7168, (256, 256)),  # H3 out_proj
+        (4128, 3840, 3840, (256, 256)),  # Z-Image
+        (4128, 3840, 10240, (256, 256)),  # Z-Image
+        (4112, 3072, 3072, (256, 256)),  # MOSS-Image
+        # A power-of-two contraction at a small M aliases L2 with a 256-wide tile.
         (4112, 4096, 4096, (128, 128)),  # Qwen-Image / Klein at M=4112
         (2048, 4096, 4096, (128, 128)),
-        # a short contraction keeps the 128x128 tile
         (2048, 4304, 1152, (128, 128)),
         (1024, 3456, 1152, (128, 128)),
-        # an output below the mid-width class is unchanged
         (4096, 2048, 2048, (128, 128)),
         (4096, 2048, 8192, (128, 128)),
     ],
@@ -194,28 +190,23 @@ def test_shape_heuristic(M, N, K, expected_tile):
 @pytest.mark.parametrize(
     "M, N, K, transposed_b, expected_tile",
     [
-        # small M: one 64x64 launch beats a 128-row launch plus its 64-row tail launch (two single-wave grids).
-        (192, 2560, 2560, False, (64, 64)),  # +1.6x over 128x128
-        (192, 2560, 2560, True, (64, 64)),  # +1.36x
+        (192, 2560, 2560, False, (64, 64)),
+        (192, 2560, 2560, True, (64, 64)),
         (256, 4096, 4096, False, (64, 64)),
         (128, 8192, 5120, True, (64, 64)),
         (32, 25600, 5120, False, (64, 64)),  # 32-token prompt
-        (1, 96768, 2688, False, (16, 64)),  # H3 adaln, group 64: +4% over 64x64
-        (16, 6144, 6144, True, (16, 64)),  # +15-20% over 64x64 in the gradient direction
-        # ... but a wide output pays for the 128x128 tile's larger N panel even at these row counts
-        (192, 12288, 4096, False, (128, 128)),  # the 64x64 tile loses 1.34x
+        (1, 96768, 2688, False, (16, 64)),  # H3 adaln, group 64
+        (16, 6144, 6144, True, (16, 64)),
+        (192, 12288, 4096, False, (128, 128)),
         (192, 12288, 4096, True, (64, 64)),  # the gradient's output is K = 4096, not 12288
-        (128, 12288, 4096, False, (128, 128)),  # 64x64 loses 1.38x. 256x256 loses 2x
+        (128, 12288, 4096, False, (128, 128)),
         (256, 12288, 4096, False, (128, 128)),
-        # M = 512: four 128-row tiles, so the output width decides. Below 8192 the 64x64 tile wins (+4% on
-        # 4096x4096, +29% on 2048x1024), which is what the earlier 256x256 rule got wrong.
         (512, 4096, 4096, False, (64, 64)),
         (512, 4096, 4096, True, (64, 64)),
         (512, 2048, 1024, True, (64, 64)),
-        # ... a long reduction or a huge output puts the weight traffic back in charge
         (512, 12288, 4096, False, (128, 128)),
         (512, 248320, 4096, False, (256, 256)),
-        (4112, 4096, 4096, True, (128, 128)),  # ... while a mid-size M still prefers 128x128 (+3.5%)
+        (4112, 4096, 4096, True, (128, 128)),
         (9232, 4096, 4096, True, (256, 256)),
     ],
 )
@@ -425,9 +416,9 @@ def test_hadamard_matches_the_reference_construction():
     for size in (4, 16, 64, 256):
         got = build_hadamard(size)
         assert torch.equal(got, _reference_hadamard(size))
-        assert torch.equal(got, got.T)  # symmetric, so it is its own inverse
-        assert torch.equal(got @ got, torch.eye(size))  # orthogonal
-    # cached, and a different dtype/device is a different matrix
+        assert torch.equal(got, got.T)
+        assert torch.equal(got @ got, torch.eye(size))
+    # Cached. A different dtype or device is a different matrix.
     assert build_hadamard(256) is build_hadamard(256)
     assert build_hadamard(256, dtype=torch.float64).dtype == torch.float64
     with pytest.raises(ValueError, match="power of four"):
@@ -452,12 +443,10 @@ def test_quantize_rowwise_int8_codes_and_clamp():
     assert torch.equal(q, ref_q)
     assert torch.equal(scale, ref_scale)
 
-    # A scale derived from the row's absmax already stays inside [-127, 127], so the clamp is only a guard:
-    # no value, dtype or rounding can reach -128, which is why the -128 floor some weight recipes use is
-    # unobservable (and why the clamp is not an argument).
+    # A scale derived from the row's absmax cannot reach -128, so the clamp is only a guard.
     torch.manual_seed(0)
     adversarial = [
-        -torch.ones(4, 256, device=DEV),  # the absmax is the most negative value
+        -torch.ones(4, 256, device=DEV),
         torch.randn(64, 512, device=DEV) * 1e-30,
         torch.randn(64, 512, device=DEV) * 1e30,
         torch.randn(64, 512, device=DEV).clamp(-1e-4, 1.0),
@@ -468,7 +457,7 @@ def test_quantize_rowwise_int8_codes_and_clamp():
         codes = quantize_rowwise_int8(tensor)[0]
         assert codes.min() >= -127 and codes.max() <= 127
 
-    # a stored scale can be out of range, and there the bound is the absmax's code, not -128
+    # A stored scale can be out of range. The bound is the absmax's code, not -128.
     x = torch.tensor([[-1.0, 0.5]], device=DEV)
     stored_scale = torch.tensor([1.0 / 130.0], device=DEV)  # -1 / scale = -130
     assert quantize_rowwise_int8(x, stored_scale)[0].min() == -127
@@ -486,7 +475,7 @@ def test_quantize_convrot_weight_matches_the_reference(dtype, shape, rotate_dtyp
     assert q.dtype == torch.int8 and q.shape == weight.shape
     assert torch.equal(q, ref_q)
     assert torch.equal(scale, ref_scale)
-    # the -128 floor one reference implementation uses cannot change a single code on a derived scale
+    # The -128 floor one reference implementation uses cannot change a code on a derived scale.
     assert torch.equal(q, _reference_quantize_weight(weight, rotate_dtype or dtype, clamp_min=-128.0)[0])
 
 
@@ -496,7 +485,7 @@ def test_dequantize_convrot_weight_round_trips_the_rotation():
     q, scale = quantize_convrot_weight(weight, rotate_dtype=torch.float32)
     back = dequantize_convrot_weight(q, scale)
     relative = (back - weight.float()).norm() / weight.float().norm()
-    # one int8 rounding per row: worst case 1/(2*127) of the row's absmax, scaled by absmax/rms
+    # One int8 rounding per row. The bound is 1/(2*127) of absmax, scaled by absmax/rms.
     assert relative < 1e-2
     assert back.dtype == torch.float32
 

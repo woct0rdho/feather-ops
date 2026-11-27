@@ -34,18 +34,7 @@ _BLOCK_NS = tuple(sorted({block_n for _, block_n in _TILES_ONE_ROW}, reverse=Tru
 
 
 def select_conv3x3_config(c_out: int, width: int) -> tuple[int, int, int, int, int] | None:
-    """`(warps_m, warps_n, repeat_m, repeat_n, rows)` for one convolution, or None if no tile fits.
-
-    The largest `block_m` dividing `c_out` wins, then the largest `block_n` dividing `width`, else the
-    largest `block_n` that merely fits - the last column block then overlaps its neighbour and recomputes
-    those columns with the same reduction order, so the duplicate stores are identical.
-
-    `rows` is how many output rows one block computes. Two rows stage a 4-row halo for 2 output rows,
-    which drops the input re-read from about three times to about twice per output row and halves the
-    per-block staging and epilogue work, at the cost of doubling the accumulators. That only fits where
-    the single-row tile is narrow in `C_out` (a 128-wide image, or a `C_out` that no 128-wide tile
-    divides), which is exactly where it is selected.
-    """
+    """`(warps_m, warps_n, repeat_m, repeat_n, rows)` for one convolution, or None if no tile fits."""
     for block_m in _BLOCK_MS:
         if c_out % block_m:
             continue
@@ -63,14 +52,7 @@ def select_conv3x3_config(c_out: int, width: int) -> tuple[int, int, int, int, i
 
 
 def conv3x3_prefetch(tile: tuple[int, int, int, int, int], c_in: int) -> bool:
-    """Whether to prefetch the next channel group into registers.
-
-    The prefetch hides the next group's global load behind this group's compute, so it needs enough groups
-    and a wide enough N panel to pay. Measured per cell (`bench/benchmark_conv3x3.py --variants both`):
-    +3.5 to +7.9% on every `block_n = 256` tile with `C_in >= 128`, +6.1% on the 128x128 two-row tile, and
-    -8 to -9% on the 64x256 two-row tile, which is where the doubled accumulator set leaves no room to
-    preload. The variant is instantiated for every tile, so this is a pure runtime choice.
-    """
+    """Whether to prefetch the next channel group into registers."""
     block_m, block_n, rows = conv_block_sizes(tile)
     if c_in < CONV_PREFETCH_MIN_C_IN or block_n < 128:
         return False
@@ -78,23 +60,7 @@ def conv3x3_prefetch(tile: tuple[int, int, int, int, int], c_in: int) -> bool:
 
 
 def select_backend(dtype: torch.dtype, c_in: int, c_out: int, height: int, width: int) -> str:
-    """Which implementation should run this 3x3 stride-1 convolution.
-
-    `"kernel"` for `conv3x3_prepacked`, `"miopen"` for the delegated path (`F.conv2d` with cuDNN/MIOpen
-    forced on), `"torch"` for plain `F.conv2d`, which ComfyUI runs as im2col + `addmm`.
-
-    fp16 is delegated while the input is small enough to stay cache-resident, because MIOpen's fp16
-    Winograd does 4/9 of the multiplies and gfx11 has the packed fp16 VALU instructions that make its
-    transforms cheap, which a direct convolution cannot match. Past that footprint the activation
-    stream goes cache-cold and the kernel takes over. bf16 is never delegated for a shape the kernel
-    tiles: MIOpen has no bf16 Winograd, and its best bf16 path is slower than this kernel.
-
-    A shape the kernel cannot tile - `C_in % 8`, a `C_out` that no tile divides, a width below 32 - is
-    a different question: there the choice is MIOpen against im2col, and im2col is what torch does
-    today, 2-10x slower than MIOpen on the measured no-tile shapes (a VAE's first and last conv are
-    exactly these). Those are delegated while MIOpen holds that lead, which for bf16 stops at
-    `MIOPEN_BF16_FALLBACK_MAX_INPUT_ELEMS`.
-    """
+    """Which implementation should run this 3x3 stride-1 convolution."""
     elements = c_in * height * width
     if dtype == torch.float16 and elements <= MIOPEN_FP16_MAX_INPUT_ELEMS:
         return "miopen"
@@ -135,11 +101,10 @@ def conv2d_miopen(
     """`F.conv2d` with cuDNN/MIOpen forced on, for the delegated fp16 path.
 
     ComfyUI sets `torch.backends.cudnn.enabled = False` on AMD, and under that flag the delegated
-    call would silently run the im2col path, which is slower than this kernel. Forcing the flag per
-    call keeps the delegation honest without changing the caller's global state.
+    call would silently run the im2col path. Forcing the flag per call keeps the delegation honest
+    without changing the caller's global state.
     """
-    # benchmark=False pins MIOpen to its heuristic find (no exhaustive search, no autotune), which
-    # is the point of delegating: the solver is picked once by MIOpen's predictor, per shape.
+    # benchmark=False pins MIOpen to its per-shape heuristic instead of an exhaustive search.
     with miopen_flags():
         return F.conv2d(input, weight, bias, stride, padding, dilation, groups)
 
@@ -194,7 +159,7 @@ def conv3x3_prepacked(
     """3x3, stride 1, padding 1 conv over a prepacked weight. No fall back, no checking of extras.
 
     `C_in` must be a multiple of 8. It need not be a multiple of 16 (the prepack zero pads). `tile` and
-    `prefetch` default to the heuristics. They exist so a benchmark or a test can pin them.
+    `prefetch` override the heuristics.
     """
     out = torch.empty((x.shape[0], w_packed.shape[1], x.shape[2], x.shape[3]), device=x.device, dtype=x.dtype)
     if tile is None:

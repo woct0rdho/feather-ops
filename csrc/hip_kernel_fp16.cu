@@ -60,7 +60,6 @@ __global__ void mm_fp16_kernel(
     // K0xMxK1 layout for A matrix (no extra LDS padding).
     // K1 = 8 for fp16: enables vec8 LDS reads (like CK)
     constexpr int kK1 = 8;
-    // K0 = 16 / 8 = 2
     constexpr int kK0 = kWmmaK / kK1;
     constexpr int kAStrideK1 = kK1;
     constexpr int kShASize = kUnrollK * kK0 * kBlockM * kAStrideK1;
@@ -70,7 +69,7 @@ __global__ void mm_fp16_kernel(
     constexpr int kShBSize = kUnrollK * kK0 * kBlockN * kBStrideK1;
 
     // C-shuffle epilogue reuses sh_a and sh_b memory. Each warp needs 16*16 halfs.
-    constexpr int kCStride = kWmmaN;  // 16 elements per row
+    constexpr int kCStride = kWmmaN;
 
     union SharedStorage {
         struct {
@@ -83,7 +82,7 @@ __global__ void mm_fp16_kernel(
 
     // 2D block order: a `group_m x group_n` tile of blocks is visited before moving to the next tile,
     // so the A panel of the group_m M blocks and the B panel of the group_n N blocks both stay in L2
-    // across the group. group_m == group_n == 1 is the original N-fastest (A-reuse) order.
+    // across the group. group_m == group_n == 1 is the N-fastest (A-reuse) order.
     const int num_m_blocks = static_cast<int>((M + kBlockM - 1) / kBlockM);
     const int num_n_blocks = static_cast<int>((N + kBlockN - 1) / kBlockN);
     const int gm = group_m > 0 ? group_m : 1;
@@ -100,14 +99,13 @@ __global__ void mm_fp16_kernel(
     const int block_m = m_block_idx * kBlockM;
     const int block_n = n_block_idx * kBlockN;
     // Rows of this block that exist. The masked path clamps A to the last valid row and drops the rest in
-    // the epilogue. The tail-free path is exactly the old full tile.
+    // the epilogue.
     const int m_rows = kTailFree ? kBlockM : static_cast<int>(min(static_cast<int64_t>(kBlockM), M - block_m));
     const int64_t m_clamp_row = M - 1;
 
     const int tid = static_cast<int>(threadIdx.x);
     constexpr int kThreads = kWaveSize * kBlockWarpsM * kBlockWarpsN;
 
-    // Flattened wave mapping with 1D thread blocks.
     const int wave_id = tid / kWaveSize;
     const int warp_m = wave_id % kBlockWarpsM;
     const int warp_n = wave_id / kBlockWarpsM;
@@ -124,8 +122,7 @@ __global__ void mm_fp16_kernel(
         }
     }
 
-    // Loading A: K0xMxK1 layout with physical/inverse row mapping and
-    // wave-separated global-read ownership.
+    // A uses K0xMxK1 with physical/inverse row mapping and wave-separated global-read ownership.
     constexpr int kAVecs = kK0 * kBlockM;
     constexpr int kAOwnerWaves = kEnableAWsgr ? kBlockWarpsM : (kBlockWarpsM * kBlockWarpsN);
     constexpr int kAOwnerThreads = kAOwnerWaves * kWaveSize;
@@ -149,13 +146,12 @@ __global__ void mm_fp16_kernel(
             const int vec_idx = a_owner_tid + v * kAOwnerThreads;
             if (vec_idx >= kAVecs) continue;
 
-            // Decode vec_idx to [k0][m_phys].
             const int k0 = vec_idx / kBlockM;
             const int m_phys = vec_idx % kBlockM;
 
             const int64_t a_row = kTailFree ? (block_m + m_phys)
                                             : ((m_phys < m_rows) ? (block_m + m_phys) : m_clamp_row);
-            const int64_t a_k_raw = kk + k0 * kK1; // Start K position for this K0 slice
+            const int64_t a_k_raw = kk + k0 * kK1;
             const int64_t a_k = kTailFree ? a_k_raw : (a_k_raw < K ? a_k_raw : (K - kK1));
             const half* __restrict__ const a_src = a + a_row * K + a_k;
 
@@ -164,7 +160,6 @@ __global__ void mm_fp16_kernel(
         }
     };
 
-    // Loading B: K0xNxK1 layout
     constexpr int kBVecs = kK0 * kBlockN;
     constexpr int kBVecsPerThread = (kBVecs + kThreads - 1) / kThreads;
     const auto sh_b_row_ptr = [&](const int stage, const int k0, const int n) -> half* {
@@ -213,7 +208,6 @@ __global__ void mm_fp16_kernel(
         *reinterpret_cast<uint4*>(sh_b_dst) = value;
     };
 
-    // Pipeline setup
     constexpr int kChunkK = kWmmaK * kUnrollK;
     const int total_chunks = static_cast<int>((K + kChunkK - 1) / kChunkK);
 
@@ -228,7 +222,6 @@ __global__ void mm_fp16_kernel(
 
         const int lane_in_subgroup = lane % 16;
 
-        // Pre-load all B fragments (one per rn tile)
         half all_reg_b[kRepeatN][16];
         #pragma unroll
         for (int rn = 0; rn < kRepeatN; ++rn) {
@@ -247,7 +240,6 @@ __global__ void mm_fp16_kernel(
             *reinterpret_cast<fp16x16_t*>(&all_reg_b[rn]) = *reinterpret_cast<fp16x16_t*>(&reg_b);
         }
 
-        // For each rm: load A once, compute all rn tiles with cached B
         #pragma unroll
         for (int rm = 0; rm < kRepeatM; ++rm) {
             const int tile_m = warp_m + rm * kBlockWarpsM;
@@ -278,7 +270,6 @@ __global__ void mm_fp16_kernel(
         }
     };
 
-    // Prologue: load first chunk into LDS
     #pragma unroll
     for (int u = 0; u < kUnrollK; ++u) {
         const int64_t k = static_cast<int64_t>(u) * kWmmaK;
@@ -291,7 +282,6 @@ __global__ void mm_fp16_kernel(
     }
     __syncthreads();
 
-    // Main loop
     for (int iter_idx = 0; iter_idx < total_chunks; ++iter_idx) {
         if constexpr (kEnableBPrefetch) {
             static_assert(kUnrollK == 2 || kUnrollK == 4);
@@ -395,8 +385,7 @@ __global__ void mm_fp16_kernel(
         }
     }
 
-    // Epilogue: C-Shuffle - write output with coalesced vec8 stores
-    // Use LDS to transpose from column-major (WMMA layout) to row-major (coalesced)
+    // C-shuffle epilogue: transpose the column-major WMMA accumulators through LDS for coalesced stores.
     if (wave_id < kBlockWarpsM * kBlockWarpsN) {
         half* __restrict__ const sh_c = sh.c[wave_id][0];
         const int subgroup = lane / 16;
@@ -415,8 +404,7 @@ __global__ void mm_fp16_kernel(
                     if (tile_m_base >= M || tile_n_base >= N) continue;
                 }
 
-                // Step 1: Write acc to LDS in column-major order (WMMA layout)
-                // Each thread writes 8 values to one column
+                // Write the accumulator to LDS in WMMA column-major order.
                 const int col = lane_in_subgroup;
                 #pragma unroll
                 for (int acc_idx = 0; acc_idx < 8; ++acc_idx) {
@@ -428,11 +416,9 @@ __global__ void mm_fp16_kernel(
                     sh_c[row_phys * kCStride + col] = __float2half_rn(acc[repeat_idx][acc_idx]);
                 }
 
-                // Wave executes in lockstep (SIMT), so all writes complete before reads
-                // No explicit barrier needed within a wave
+                // A wave is lockstep, so its LDS writes complete before its reads without a barrier.
 
-                // Step 2: Read from LDS in row-major order for coalesced global write
-                // 32 threads -> 16 rows, 2 threads per row, each handles 8 columns
+                // Read back in row-major order: two threads per row, eight columns each.
                 const int read_row = lane / 2;
                 const int read_row_phys = c_row_logi_to_phys_16(read_row);
                 const int col_half = lane % 2;  // 0 = cols 0-7, 1 = cols 8-15
@@ -478,14 +464,10 @@ constexpr bool should_enable_a_wsgr_by_heuristic(const int64_t M)
         return false;
     }
 
-    // Region 1: tiny-M tiles (repeat_m=1) and very tall tiles (repeat_m=8)
-    // do not benefit from concentrating A stores onto owner waves.
     if constexpr (Config::kRepeatM == 1 || Config::kRepeatM >= 8) {
         return false;
     }
 
-    // Region 2: repeat_m=2 only helps on tall wave layouts.
-    // u=2 stays mildly positive across the sweep. u=4 flips on at M ~= 512.
     if constexpr (Config::kRepeatM == 2) {
         if constexpr (Config::kBlockWarpsM > Config::kBlockWarpsN) {
             return Config::kUnrollK == 2 || M >= 512;
@@ -493,8 +475,6 @@ constexpr bool should_enable_a_wsgr_by_heuristic(const int64_t M)
         return false;
     }
 
-    // Region 3: repeat_m=4 is only consistently positive on balanced square tiles
-    // with the lighter u=2 chunk schedule.
     return Config::kBlockWarpsM == Config::kBlockWarpsN && Config::kUnrollK == 2;
 }
 
@@ -506,24 +486,18 @@ constexpr bool should_enable_b_prefetch_by_heuristic(
 {
     constexpr int kBlockN = kWmmaN * Config::kBlockWarpsN * Config::kRepeatN;
 
-    // Region 1: long-K / refill-dominated shapes.
-    // Wide-N config families are consistently positive here.
     if (K >= 8192) {
         if constexpr (Config::kBlockWarpsN >= 4) {
             return true;
         }
 
-        // Balanced narrow-N families only help at small-M.
         if constexpr (Config::kBlockWarpsM == Config::kBlockWarpsN) {
             return M <= 512;
         }
 
-        // Asymmetric narrow-N families help for tiny-M and large-M, but not the mid-M crossover.
         return M <= 256 || M >= 2048;
     }
 
-    // Region 2: short-K / wide-N shapes.
-    // Only the wide-N tiles benefit, and only until M grows past the crossover.
     if (K <= 2048 && N >= 8192) {
         if constexpr (kBlockN >= 256) {
             return M <= 2048;
@@ -553,10 +527,7 @@ void launch_mm_fp16_kernel(
     const int num_n_blocks = static_cast<int>((N + kBlockN - 1) / kBlockN);
     const int64_t weight_bytes = N * K * 2;
 
-    // A 2D group keeps both panels resident: gm*block_m*K*2 bytes of A and gn*block_n*K*2 bytes of B.
-    // The measured default is the original N-fastest order: it keeps the A panel hot and is faster on
-    // almost every cell. The exception is a weight large enough that a B panel is the thing worth
-    // reusing across M blocks. The weight-streaming cells are the only place the group paid.
+    // Grouping trades A-panel reuse for B-panel reuse. It only helps a small M with a very large weight.
     int group_m = 1;
     int group_n = 1;
     if (M <= 512 && num_m_blocks > 1 && weight_bytes >= (512 << 20)) {
@@ -713,7 +684,6 @@ void mm_fp16(
     STD_TORCH_CHECK(c.size(0) == M, "c.shape[0] must equal M");
     STD_TORCH_CHECK(c.size(1) == N, "c.shape[1] must equal N");
 
-    // Contiguous fast path requirements
     STD_TORCH_CHECK(a.stride(0) == K, "a.stride(0) must equal K (", K, ")");
     STD_TORCH_CHECK(a.stride(1) == 1, "a.stride(1) must be 1");
     STD_TORCH_CHECK(b_prepacked.stride(0) == N * 8, "b_prepacked.stride(0) must equal N*8 (", N * 8, ")");

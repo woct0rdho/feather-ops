@@ -7,8 +7,7 @@ works as long as `N` and `K` are multiples of 16.
 
 `scaled_mm_hip` picks the tile from the shape with the static heuristic below and hands it to the kernel
 through an opaque op, so `torch.compile` sees one node regardless of the shape class and the output
-allocation stays in the traced region. Pass `tile=` to pin it, which is what the benchmark sweeps and the
-tests do.
+allocation stays in the traced region. Pass `tile=` to pin it.
 """
 
 import torch
@@ -16,9 +15,7 @@ from torch.library import custom_op
 
 from .tiles import gemm_block_sizes
 
-# Tile shapes the heuristic can return, each an alias for one row of `SCALED_MM_TILES`, named by the
-# (block_m x block_n) box it covers. The last field is the register-prefetch flag. The shipped heuristic
-# uses the no-prefetch form on the short tiles because the prefetch path measured 30-50% slower there.
+# Aliases named by the (block_m x block_n) box. The last field is the register-prefetch flag.
 _TILE_16x256 = (1, 8, 4, 1, 2, 0)
 _TILE_16x64 = (1, 2, 4, 1, 2, 0)
 _TILE_32x64 = (1, 2, 2, 2, 2, 0)
@@ -28,8 +25,7 @@ _TILE_128x256 = (1, 8, 4, 8, 2, 0)
 _TILE_16x256_U2 = (1, 8, 2, 1, 2, 0)
 _TILE_128x128_U4 = (2, 4, 4, 4, 2, 0)
 
-# Weights up to this size stay in L2 across M tiles, so the tile height stops being the throughput and
-# the pick follows the output width and the grid instead.
+# Weights up to this size remain L2-resident across M tiles.
 _WEIGHT_L2_SMALL_BYTES = 8 << 20
 
 
@@ -41,33 +37,14 @@ def select_scaled_mm_config(
     b_dtype: torch.dtype = torch.float8_e5m2,
     out_dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[int, int, int, int, int, int]:
-    """Static tile choice for one shape.
-
-    Fitted on the shared grid in `bench/cells.py`. The tile height tracks the block count until M is large
-    enough that the weight traffic binds: below 128 rows a 16-row tile is the throughput, 129-256 rows want
-    64 columns x 128 rows, and above 512 rows the short 64x128 tile is the default, because the weight
-    traffic it re-reads is what binds and a taller tile only helps once `N` is wide enough that the grid,
-    not the traffic, would starve. The 1024-wide and 1281-1792-wide outputs are
-    the exception, where a 16-row tile keeps enough blocks in flight to beat every taller one. At 512 rows
-    the tile height is already bought (four M tiles), so the output width and the reduction length decide.
-    The boundaries are measured, not derived: re-fit them with `python -m bench.benchmark_scaled_mm_hip
-    --tiles` rather than reasoning about them.
-    """
+    """Static tile choice for one shape."""
     del a_dtype, b_dtype, out_dtype
 
     if M <= 16:
-        # A row or two: a 16-row tile is the only way to get enough blocks, and at that height the N panel has
-        # to be narrow too (16x64 is 1.6-2.7x the 16x256 tile on every cell measured) unless the weight is so
-        # wide that streaming it is the whole cost (`1 x 96768 x 2688`).
         return _TILE_16x256 if N >= 16384 else _TILE_16x64
     if M <= 128:
-        # 1.2-2.4x the 64-wide tile: at these row counts the block count is the throughput, so the 64-row tile
-        # buys nothing and the narrower one buys parallelism.
         return _TILE_32x64 if N >= 8192 else _TILE_16x64
     if M <= 256:
-        # Past 128 rows the 64x128 tile is the pick (1.3-1.4x the 64-wide one), except over a long contraction
-        # where the 32x64 tile's extra blocks still win, or a wide-enough N where the 128x256 tile has the
-        # better block/weight-traffic balance.
         if N <= 4096 and K >= 8192:
             return _TILE_32x64
         if M > 224 and 2048 <= N <= 4096 and K <= 4096:
@@ -84,8 +61,6 @@ def select_scaled_mm_config(
     if N <= 1024:
         return _TILE_16x64
     if 1280 < N <= 1792 and M <= 4608:
-        # The 1536-wide cells at up to 4608 rows: a 16-row tile is the only one that fills the machine
-        # there. Past that the grid is already large and the tall tile's weight traffic wins.
         return _TILE_16x64
     if N <= 1280:
         return _TILE_64x128
@@ -130,7 +105,7 @@ def scaled_mm_hip(
 ) -> torch.Tensor:
     """`(a @ b^T) * scale + bias` against the prepacked fp8 weight `b_prepacked`.
 
-    `tile` defaults to the heuristic. It exists so a benchmark or a test can pin it.
+    `tile` overrides the heuristic.
     """
     out = torch.empty((a.shape[0], b_prepacked.shape[1]), device=a.device, dtype=out_dtype)
     if tile is None:

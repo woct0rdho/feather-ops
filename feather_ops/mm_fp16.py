@@ -7,8 +7,7 @@ are multiples of 16.
 
 `mm_fp16_hip` picks the tile from the shape with the static heuristic below and hands it to the
 kernel through an opaque op, so `torch.compile` sees one node regardless of the shape class and the
-output allocation stays in the traced region. Pass `tile=` to pin it, which is what the benchmark
-sweeps and the tests do.
+output allocation stays in the traced region. Pass `tile=` to pin it.
 """
 
 import torch
@@ -16,9 +15,7 @@ from torch.library import custom_op
 
 from .tiles import gemm_block_sizes
 
-# Tile shapes the heuristic can return, each an alias for one row of `MM_FP16_TILES`, named by the
-# (block_m x block_n) box it covers. The set is deliberately small: most cells are decided by M, the
-# weight footprint and the grid shape, and the rare boxes lose more than they gain.
+# Aliases named by the (block_m x block_n) box of one `MM_FP16_TILES` row.
 _TILE_16x16 = (1, 1, 2, 1, 1)
 _TILE_16x256 = (1, 8, 2, 1, 2)
 _TILE_32x64 = (1, 2, 2, 2, 2)
@@ -31,24 +28,12 @@ _TILE_128x256 = (1, 8, 2, 8, 2)
 _TILE_256x128_TALL = (2, 4, 4, 8, 2)
 _TILE_256x256 = (2, 8, 2, 8, 2)
 
-# Weights up to this size stay in L2 across M tiles, so the tile height stops being the throughput and
-# the pick follows the output width and the grid instead.
+# Weights up to this size remain L2-resident across M tiles.
 _WEIGHT_L2_SMALL_BYTES = 32 << 20
 
 
 def select_mm_fp16_config(M: int, N: int, K: int) -> tuple[int, int, int, int, int]:
-    """Static tile choice for one fp16 shape.
-
-    Fitted on the shared grid in `bench/cells.py`. The shape classes are driven by the grid shape
-    (M blocks x N blocks), the weight footprint and the contraction length:
-
-    - Tiny M uses 16x16, or 16x256 at N >= 16384. At M=32 with a wide N, 32x128 fills the grid better.
-    - M <= 128 with wide N wants 128x64. Otherwise the 16x16 tile creates enough blocks.
-    - M <= 224/256 uses 64x64 or 128x128, with 256x128 u4 for a wide N.
-    - M <= 512 uses 64x64 for narrow N with a short K, 128x128 as the default, and 256x256 for N >= 12288.
-    - Above 512, the default is 128x128. Wide N switches to 256x256, long-K/odd-N cells use
-      128x192 or 128x256, and a weight that fits comfortably in L2 but a large M uses 256x256.
-    """
+    """Static tile choice for one fp16 shape."""
     weight_bytes = N * K * 2
 
     if M <= 16:
@@ -68,7 +53,6 @@ def select_mm_fp16_config(M: int, N: int, K: int) -> tuple[int, int, int, int, i
             return _TILE_64x64
         return _TILE_128x128
 
-    # M > 512. A very narrow N plus a short K is the only place 32x64 still wins.
     if N <= 1024 and K <= 4096:
         return _TILE_32x64
     if N <= 4608 and K <= 4608 and min(N, K) <= 1600 and max(N, K) >= 3456 and K >= 1152:
@@ -130,8 +114,8 @@ def mm_fp16_hip(
 ) -> torch.Tensor:
     """`a @ b_prepacked^T + bias` for fp16 `a` and an fp16 prepacked weight.
 
-    `tile` defaults to the heuristic. `out` is optional so a benchmark can preallocate it. The public
-    path allocates here, outside the custom op, which is what lets `torch.compile` pool the buffer.
+    `tile` overrides the heuristic. `out` is optional for preallocation. The public path allocates here,
+    outside the custom op, which is what lets `torch.compile` pool the buffer.
     """
     if out_dtype is not torch.float16:
         raise ValueError(f"mm_fp16_hip only supports float16 output, got {out_dtype}")

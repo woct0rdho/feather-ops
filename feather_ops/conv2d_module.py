@@ -23,7 +23,7 @@ from .conv2d import (
 
 CONV3X3_PACKED_ATTRIBUTE = "_feather_conv3x3_packed"
 
-# What a module caches: the prepacked weight and a contiguous bias in the weight's dtype (None without one).
+# The prepacked weight and a contiguous bias in the weight's dtype, or None without a bias.
 Conv3x3Prepack = tuple[torch.Tensor, torch.Tensor | None]
 
 
@@ -133,7 +133,7 @@ class Conv2d(nn.Conv2d):
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         if conv3x3_module_reason(self) is not None or conv3x3_eligibility(input, self.weight, self.bias, self.stride, self.padding, self.dilation, self.groups):
-            return super().forward(input)  # geometry or this call is out of scope
+            return super().forward(input)
         backend = select_backend(input.dtype, input.shape[1], self.weight.shape[0], input.shape[2], input.shape[3])
         if backend == "kernel":
             packed, bias = prepacked_conv3x3(self)

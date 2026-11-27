@@ -45,10 +45,9 @@ _SmemCriteria = Callable[[int, int, int, int, torch.dtype, torch.dtype, int], bo
 
 
 def _get_forced_triton_config() -> triton.Config | None:
-    """
-    Optional one-config override to make Triton and HIP fixed-config comparisons easy.
-    Format:
-      TRITON_SCALED_MM_FORCE_CONFIG=BLOCK_M,BLOCK_N,BLOCK_K,GROUP_M,NUM_WARPS,NUM_STAGES
+    """Optional one-config override for fixed-config comparisons.
+
+    Format: `TRITON_SCALED_MM_FORCE_CONFIG=BLOCK_M,BLOCK_N,BLOCK_K,GROUP_M,NUM_WARPS,NUM_STAGES`.
     """
     raw = os.getenv("TRITON_SCALED_MM_FORCE_CONFIG", "").strip()
     if not raw:
@@ -169,7 +168,6 @@ def prune_configs(smem_criteria: _SmemCriteria, configs: list[triton.Config], ar
         pruned_configs.append(config)
 
     if os.getenv("AUTOTUNE_DISABLE", "0") == "1":
-        # Return one config in the middle
         return [pruned_configs[len(pruned_configs) // 2]]
 
     return pruned_configs

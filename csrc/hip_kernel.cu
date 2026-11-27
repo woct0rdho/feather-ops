@@ -139,12 +139,8 @@ __device__ __forceinline__ constexpr int a_row_phys_to_logi_16(const int x) {
 //   end. A is clamped into range for those steps, and a clamped A times a zero B row is still zero,
 //   so no staging path needs a branch.
 //
-// `kPrefetch` overlaps the refill with the WMMAs: the next chunk is fetched into registers before this
-// chunk is multiplied and stored into the same LDS buffer afterwards. That hides the global load latency
-// without a second buffer, so it costs no LDS and no occupancy - but it keeps both barriers per chunk.
-// It pays on the short tiles, where the refill is a large fraction of the chunk, and loses on the tall ones,
-// so it is a per-tile choice like `unroll_k`. A second LDS buffer (one barrier per chunk) was measured
-// against this and lost: it halves the workgroups resident on the 64 KB-per-WGPU budget for no more overlap.
+// `kPrefetch` fetches the next chunk into registers while this chunk is multiplied, then stores it into
+// the same LDS buffer after the read barrier. It costs no extra LDS but keeps two barriers per chunk.
 template <int kBlockWarpsM,
           int kBlockWarpsN,
           int kUnrollK,
@@ -176,7 +172,6 @@ __global__ void scaled_mm_kernel(
     // keeping compact LDS footprint and 128-bit accesses.
     // K1 = 8 for fp16: enables vec8 LDS reads (like CK)
     constexpr int kK1 = 8;
-    // K0 = 16 / 8 = 2
     constexpr int kK0 = kWmmaK / kK1;
     constexpr int kAStrideK1 = kK1;
     constexpr int kShASize = kUnrollK * kK0 * kBlockM * kAStrideK1;
@@ -184,7 +179,7 @@ __global__ void scaled_mm_kernel(
 
     // B uses NxK prepacked layout for efficient vec16 stores during loading
     // C-shuffle epilogue reuses sh_a and sh_b memory. Each warp needs 16*16 output elements.
-    constexpr int kCStride = kWmmaN;  // 16 elements per row
+    constexpr int kCStride = kWmmaN;
 
     union SharedStorage {
         struct {
@@ -197,16 +192,13 @@ __global__ void scaled_mm_kernel(
 
     const int block_m = static_cast<int>(blockIdx.y) * kBlockM;
     const int block_n = static_cast<int>(blockIdx.x) * kBlockN;
-    // Rows of this block that exist. The rest still run through the tile and are dropped by the epilogue.
-    // A tail-free launch is the shipped tile exactly: every tile is full, so none of the clamps or masks
-    // below exist in its code. Everything else takes the masked path.
+    // Rows of this block that exist. The rest run through the tile and are dropped by the epilogue.
     const int m_rows = kTailFree ? kBlockM : static_cast<int>(min(static_cast<int64_t>(kBlockM), M - block_m));
     const int64_t m_clamp_row = M - 1;
 
     const int tid = static_cast<int>(threadIdx.x);
     constexpr int kThreads = kWaveSize * kBlockWarpsM * kBlockWarpsN;
 
-    // Flattened wave mapping with 1D thread blocks.
     const int wave_id = tid / kWaveSize;
     const int warp_m = wave_id % kBlockWarpsM;
     const int warp_n = wave_id / kBlockWarpsM;
@@ -223,7 +215,7 @@ __global__ void scaled_mm_kernel(
         }
     }
 
-    // Loading A: K0xMxK1 layout with physical/inverse row mapping.
+    // A uses K0xMxK1 with a physical/inverse row mapping.
     constexpr int kAVecs = kK0 * kBlockM;
     constexpr int kAOwnerThreads = kBlockWarpsM * kBlockWarpsN * kWaveSize;
     constexpr int kAVecsPerOwnerThread = (kAVecs + kAOwnerThreads - 1) / kAOwnerThreads;
@@ -250,13 +242,12 @@ __global__ void scaled_mm_kernel(
             const int vec_idx = tid + v * kAOwnerThreads;
             if (vec_idx >= kAVecs) continue;
 
-            // Decode vec_idx to [k0][m_phys].
             const int k0 = vec_idx / kBlockM;
             const int m_phys = vec_idx % kBlockM;
             const int m_logi = a_row_phys_to_logi(m_phys);
 
             const int64_t a_row = kTailFree ? (block_m + m_logi) : ((m_logi < m_rows) ? (block_m + m_logi) : m_clamp_row);
-            const int64_t a_k_raw = kk + k0 * kK1; // Start K position for this K0 slice
+            const int64_t a_k_raw = kk + k0 * kK1;
             const int64_t a_k = kTailFree ? a_k_raw : (a_k_raw < K ? a_k_raw : (K - kK1));
             const uint16_t* __restrict__ const a_src = a + a_row * K + a_k;
 
@@ -275,7 +266,6 @@ __global__ void scaled_mm_kernel(
         }
     };
 
-    // Loading B: NxK prepacked layout with vec16 loads
     constexpr int kBVecs = kBlockN;
     constexpr int kBVecsPerThread = (kBVecs + kThreads - 1) / kThreads;
 
@@ -295,7 +285,6 @@ __global__ void scaled_mm_kernel(
         }
     };
 
-    // Pipeline setup
     constexpr int kChunkK = kWmmaK * kUnrollK;
     const int total_chunks = static_cast<int>((K + kChunkK - 1) / kChunkK);
 
@@ -310,7 +299,6 @@ __global__ void scaled_mm_kernel(
 
         const int lane_in_subgroup = lane % 16;
 
-        // Pre-load all B fragments (one per rn tile)
         uint16_t all_reg_b[kRepeatN][16];
         #pragma unroll
         for (int rn = 0; rn < kRepeatN; ++rn) {
@@ -328,7 +316,6 @@ __global__ void scaled_mm_kernel(
             *reinterpret_cast<uint4*>(&all_reg_b[rn][8]) = *reinterpret_cast<const uint4*>(&h32[4]);
         }
 
-        // For each rm: load A once, compute all rn tiles with cached B
         #pragma unroll
         for (int rm = 0; rm < kRepeatM; ++rm) {
             const int tile_m = warp_m + rm * kBlockWarpsM;
@@ -484,11 +471,9 @@ __global__ void scaled_mm_kernel(
             }
         }
     } else {
-        // Prologue: load first chunk into LDS
         load_chunk(0);
         __syncthreads();
 
-        // Main loop
         for (int iter_idx = 0; iter_idx < total_chunks; ++iter_idx) {
             #pragma unroll
             for (int u = 0; u < kUnrollK; ++u) {
@@ -505,8 +490,7 @@ __global__ void scaled_mm_kernel(
         }
     }
 
-    // Epilogue: C-Shuffle - write output with coalesced vec8 stores
-    // Use LDS to transpose from column-major (WMMA layout) to row-major (coalesced)
+    // C-shuffle epilogue: transpose the column-major WMMA accumulators through LDS for coalesced stores.
     if (wave_id < kBlockWarpsM * kBlockWarpsN) {
         uint16_t* __restrict__ const sh_c = sh.c[wave_id][0];
 
@@ -528,9 +512,8 @@ __global__ void scaled_mm_kernel(
                     if (tile_m_base >= M || tile_n_base >= N) continue;
                 }
 
-                // Step 1: Write acc to LDS in column-major order (WMMA layout)
-                // Each thread writes 8 values to one column. Rows past M are written too (garbage that
-                // the store below drops), which keeps this loop free of divergence.
+                // Write the accumulator to LDS in WMMA column-major order. Rows past M are written too,
+                // so the loop stays divergence-free. The store below drops them.
                 const int col = lane_in_subgroup;
                 #pragma unroll
                 for (int acc_idx = 0; acc_idx < 8; ++acc_idx) {
@@ -539,11 +522,9 @@ __global__ void scaled_mm_kernel(
                     sh_c[row_phys * kCStride + col] = float_to_output_bits<kOutputBf16>(acc[repeat_idx][acc_idx] * scale_f);
                 }
 
-                // Wave executes in lockstep (SIMT), so all writes complete before reads
-                // No explicit barrier needed within a wave
+                // A wave is lockstep, so its LDS writes complete before its reads without a barrier.
 
-                // Step 2: Read from LDS in row-major order for coalesced global write
-                // 32 threads -> 16 rows, 2 threads per row, each handles 8 columns
+                // Read back in row-major order: two threads per row, eight columns each.
                 const int read_row = lane / 2;
                 const int read_row_phys = c_row_logi_to_phys_16(read_row);
                 const int col_half = lane % 2;  // 0 = cols 0-7, 1 = cols 8-15
@@ -616,9 +597,7 @@ void launch_kernel(const LaunchArgs& args) {
         args.M, args.N, args.K, args.has_scale, args.has_bias);
 }
 
-// bf16 activations are widened to fp16 while staging, so one body serves both: the fp16 decode is the
-// cheaper one and the widening is the conversion a tensor cast would do anyway. The native bf16 MMA
-// was measured against this and lost on the wide cells.
+// bf16 activations are widened to fp16 while staging, so one body serves both dtypes.
 template <typename Config, bool kUseFp8E5M2, bool kABf16In, bool kOutputBf16>
 void launch_dtype(const LaunchArgs& args, const bool tail_free) {
     if (tail_free) {
@@ -760,7 +739,6 @@ void scaled_mm(
     STD_TORCH_CHECK(c.size(0) == M, "c.shape[0] must equal M");
     STD_TORCH_CHECK(c.size(1) == N, "c.shape[1] must equal N");
 
-    // Contiguous fast path requirements
     STD_TORCH_CHECK(a.stride(0) == K, "a.stride(0) must equal K (", K, ")");
     STD_TORCH_CHECK(a.stride(1) == 1, "a.stride(1) must be 1");
     STD_TORCH_CHECK(b_prepacked.stride(0) == N * 16, "b_prepacked.stride(0) must equal N*16 (", N * 16, ")");
