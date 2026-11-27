@@ -13,7 +13,7 @@ from feather_ops.int8_convrot import (
     quantize_convrot_weight,
     quantize_rowwise_int8,
     rotate,
-    select_int8_config,
+    select_mm_int8_config,
     unpack_int8_weight,
 )
 from feather_ops.tiles import INT8_TILES
@@ -64,6 +64,13 @@ def _reference_dgrad(dy, wq, dy_scale, out_dtype):
 
 def _max_rel(got, ref):
     return ((got.float() - ref.float()).abs() / ref.float().abs().clamp(min=1e-3)).max().item()
+
+
+def _run_int8(a, weight_prepacked, a_scale, weight_scale, bias, out_dtype, transposed_b, tile):
+    n_out = weight_prepacked.numel() // a.shape[1]
+    out = torch.empty((a.shape[0], n_out), device=a.device, dtype=out_dtype)
+    torch.ops.feather_ops.int8_scaled_mm.default(a, weight_prepacked, a_scale, weight_scale, bias, out, transposed_b, *tile)
+    return out
 
 
 def test_prepack_round_trip_is_lossless():
@@ -150,11 +157,11 @@ def test_every_table_config(cfg, transposed_b):
     a = _quantized(-127, 128, (M, contraction), seed=13)
     a_scale = _scales(M, seed=14)
     if transposed_b:
-        got = int8_scaled_mm(a, packed, a_scale, None, None, torch.bfloat16, True, tile=cfg)
+        got = _run_int8(a, packed, a_scale, None, None, torch.bfloat16, True, cfg)
         ref = _reference_dgrad(a, wq, a_scale, torch.bfloat16)
     else:
         w_scale = _scales(out, seed=15)
-        got = int8_scaled_mm(a, packed, a_scale, w_scale, None, torch.bfloat16, False, tile=cfg)
+        got = _run_int8(a, packed, a_scale, w_scale, None, torch.bfloat16, False, cfg)
         ref = _reference_fwd(a, wq, a_scale, w_scale, None, torch.bfloat16)
     assert _max_rel(got, ref) < RTOL
 
@@ -183,7 +190,7 @@ def test_every_table_config(cfg, transposed_b):
     ],
 )
 def test_shape_heuristic(M, N, K, expected_tile):
-    warps_m, warps_n, _unroll, repeat_m, repeat_n = select_int8_config(M, N, K, False)
+    warps_m, warps_n, _unroll, repeat_m, repeat_n = select_mm_int8_config(M, N, K, False)
     assert (16 * warps_m * repeat_m, 16 * warps_n * repeat_n) == expected_tile
 
 
@@ -211,25 +218,44 @@ def test_shape_heuristic(M, N, K, expected_tile):
     ],
 )
 def test_shape_heuristic_small_m(M, N, K, transposed_b, expected_tile):
-    warps_m, warps_n, _unroll, repeat_m, repeat_n = select_int8_config(M, N, K, transposed_b)
+    warps_m, warps_n, _unroll, repeat_m, repeat_n = select_mm_int8_config(M, N, K, transposed_b)
     assert (16 * warps_m * repeat_m, 16 * warps_n * repeat_n) == expected_tile
+
+
+def test_auto_uses_weight_axes_in_both_directions(monkeypatch):
+    M, N_w, K_w = 512, 5888, 4096
+    packed = prepack_int8_weight(_quantized(-127, 128, (N_w, K_w), seed=20))
+    a_scale = _scales(M, seed=21)
+    w_scale = _scales(N_w, seed=22)
+    recorded = []
+
+    def fake(a, weight_prepacked, a_scale, weight_scale, bias, out, transposed_b, *tile):
+        recorded.append((transposed_b, tile))
+
+    monkeypatch.setattr(torch.ops.feather_ops.int8_scaled_mm, "default", fake)
+    int8_scaled_mm(_quantized(-127, 128, (M, K_w), seed=23), packed, a_scale, w_scale, None, torch.bfloat16, False)
+    int8_scaled_mm(_quantized(-127, 128, (M, N_w), seed=24), packed, a_scale, None, None, torch.bfloat16, True)
+    assert recorded == [
+        (False, select_mm_int8_config(M, N_w, K_w, False)),
+        (True, select_mm_int8_config(M, N_w, K_w, True)),
+    ]
 
 
 def test_shape_heuristic_uses_the_output_width_of_the_call():
     # the backward produces K, so a wide K makes it a wide-output call even when N is narrow
-    assert select_int8_config(4096, 2048, 8192, False)[0:2] == (2, 4)  # forward: output 2048
-    assert select_int8_config(4096, 2048, 8192, True)[0:2] == (4, 4)  # backward: output 8192
+    assert select_mm_int8_config(4096, 2048, 8192, False)[0:2] == (2, 4)  # forward: output 2048
+    assert select_mm_int8_config(4096, 2048, 8192, True)[0:2] == (4, 4)  # backward: output 8192
 
 
 def test_shape_heuristic_mid_width_output_in_both_directions():
     # H3 out_proj (5376, 7168): forward output 5376, gradient output 7168. Both take the 256x256 tile
-    assert select_int8_config(5376, 5376, 7168, False)[0:2] == (4, 4)
-    assert select_int8_config(5376, 5376, 7168, True)[0:2] == (4, 4)
+    assert select_mm_int8_config(5376, 5376, 7168, False)[0:2] == (4, 4)
+    assert select_mm_int8_config(5376, 5376, 7168, True)[0:2] == (4, 4)
     # the power-of-two exception is keyed on the contraction and M, not on the direction
-    assert select_int8_config(4112, 4096, 4096, False)[0:2] == (2, 4)
-    assert select_int8_config(4112, 4096, 4096, True)[0:2] == (2, 4)
-    assert select_int8_config(9232, 4096, 4096, False)[0:2] == (4, 4)
-    assert select_int8_config(9232, 4096, 4096, True)[0:2] == (4, 4)
+    assert select_mm_int8_config(4112, 4096, 4096, False)[0:2] == (2, 4)
+    assert select_mm_int8_config(4112, 4096, 4096, True)[0:2] == (2, 4)
+    assert select_mm_int8_config(9232, 4096, 4096, False)[0:2] == (4, 4)
+    assert select_mm_int8_config(9232, 4096, 4096, True)[0:2] == (4, 4)
 
 
 # activation quantizer (ConvRot producer)
@@ -373,23 +399,6 @@ def test_quantize_output_feeds_the_gemm():
     w_deq = torch.matmul((wq.float() * w_scale[:, None]).reshape(N, K // 256, 256), h).reshape(N, K)
     ref = x.float() @ w_deq.t()
     assert ((got.float() - ref).norm() / ref.norm()).item() < 2e-2
-
-
-def test_compile_is_supported():
-    """The schedule heuristic lives behind an opaque op, so a dynamic graph is one node and matches eager."""
-    torch.manual_seed(0)
-    m, n_w, k_w = 4112, 1152, 1152
-    packed = prepack_int8_weight(torch.randint(-127, 128, (n_w, k_w), device=DEV, dtype=torch.int8))
-    a = torch.randint(-127, 128, (m, k_w), device=DEV, dtype=torch.int8)
-    a_scale = torch.rand(m, device=DEV, dtype=torch.float32) * 0.02
-    w_scale = torch.rand(n_w, device=DEV, dtype=torch.float32) * 0.02
-
-    def run(a, a_scale):
-        return int8_scaled_mm(a, packed, a_scale, w_scale, None, torch.bfloat16, False)
-
-    eager = run(a, a_scale)
-    compiled = torch.compile(run, fullgraph=True, dynamic=True)(a, a_scale)
-    assert torch.equal(compiled, eager)
 
 
 def _reference_hadamard(size: int) -> torch.Tensor:

@@ -15,17 +15,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
-#define CHECK_HIP(cmd)                                                                                        \
-    do                                                                                                        \
-    {                                                                                                         \
-        hipError_t error__ = (cmd);                                                                           \
-        if (error__ != hipSuccess)                                                                            \
-        {                                                                                                     \
-            std::cerr << "HIP error: " << hipGetErrorString(error__) << " at " << __FILE__ << ':' << __LINE__ \
-                      << std::endl;                                                                           \
-            std::exit(EXIT_FAILURE);                                                                          \
-        }                                                                                                     \
-    } while (false)
+#include "benchmark_common.hpp"
 
 extern "C" bool launch_scaled_mm(
     const half* a,
@@ -61,13 +51,14 @@ struct Options
     int unroll_k = 4;
     int repeat_m = 8;
     int repeat_n = 2;
+    bool prefetch = false;
 };
 
 void print_usage(const char* argv0)
 {
     std::cout << "Usage: " << argv0
-              << " [--m M] [--n N] [--k K] [--warmup W] [--iters I] [--warps_m M] [--warps_n N] [--unroll U] [--repeat_m RM] [--repeat_n RN]\n"
-              << "Defaults: --m 8192 --n 8192 --k 8192 --warmup 10 --iters 50 --warps_m 1 --warps_n 8 --unroll 4 --repeat_m 8 --repeat_n 2\n";
+              << " [--m M] [--n N] [--k K] [--warmup W] [--iters I] [--warps_m M] [--warps_n N] [--unroll U] [--repeat_m RM] [--repeat_n RN] [--prefetch]\n"
+              << "Defaults: --m 8192 --n 8192 --k 8192 --warmup 10 --iters 100 --warps_m 1 --warps_n 8 --unroll 4 --repeat_m 8 --repeat_n 2\n";
 }
 
 Options parse_args(int argc, char** argv)
@@ -95,6 +86,7 @@ Options parse_args(int argc, char** argv)
         else if (arg == "--unroll") { need_value("--unroll"); opts.unroll_k = std::stoi(argv[++i]); }
         else if (arg == "--repeat_m") { need_value("--repeat_m"); opts.repeat_m = std::stoi(argv[++i]); }
         else if (arg == "--repeat_n") { need_value("--repeat_n"); opts.repeat_n = std::stoi(argv[++i]); }
+        else if (arg == "--prefetch") { opts.prefetch = true; }
         else if (arg == "--help" || arg == "-h")
         {
             print_usage(argv[0]);
@@ -116,29 +108,6 @@ Options parse_args(int argc, char** argv)
     }
 
     return opts;
-}
-
-void fill_random_fp8e5m2(at::Tensor& tensor)
-{
-    static constexpr uint8_t finite_e5m2_values[] = {
-        0xbc, // -1.0
-        0xba, // -0.75
-        0xb8, // -0.5
-        0xb4, // -0.25
-        0x00, //  0.0
-        0x34, //  0.25
-        0x38, //  0.5
-        0x3a, //  0.75
-        0x3c, //  1.0
-    };
-    std::mt19937 gen(42);
-    constexpr int finite_count = static_cast<int>(sizeof(finite_e5m2_values) / sizeof(finite_e5m2_values[0]));
-    std::uniform_int_distribution<int> dist(0, finite_count - 1);
-    std::vector<uint8_t> host_data(static_cast<size_t>(tensor.numel()));
-    for (uint8_t& value : host_data) {
-        value = finite_e5m2_values[dist(gen)];
-    }
-    CHECK_HIP(hipMemcpy(tensor.data_ptr(), host_data.data(), host_data.size() * sizeof(uint8_t), hipMemcpyHostToDevice));
 }
 
 int main(int argc, char** argv)
@@ -175,7 +144,7 @@ int main(int argc, char** argv)
     at::Tensor d_c = at::empty({opts.m, opts.n}, options_fp16);
 
     d_a.normal_(0.0, 1.0);
-    fill_random_fp8e5m2(d_b_prepacked);
+    fill_random_fp8e5m2(d_b_prepacked.data_ptr<uint8_t>(), static_cast<size_t>(d_b_prepacked.numel()));
     d_scale.fill_(2.34);
     d_bias.normal_(0.0, 1.0);
     d_c.zero_();
@@ -203,7 +172,7 @@ int main(int argc, char** argv)
             false, // a_bf16
             false, // output_bf16
             opts.block_warps_m, opts.block_warps_n, opts.unroll_k, opts.repeat_m, opts.repeat_n,
-            false, // prefetch
+            opts.prefetch, // prefetch
             stream
         );
         if (!launched) {
@@ -230,7 +199,7 @@ int main(int argc, char** argv)
             false, // a_bf16
             false, // output_bf16
             opts.block_warps_m, opts.block_warps_n, opts.unroll_k, opts.repeat_m, opts.repeat_n,
-            false, // prefetch
+            opts.prefetch, // prefetch
             stream
         );
         CHECK_HIP(hipEventRecord(stop, stream));
@@ -241,21 +210,7 @@ int main(int argc, char** argv)
         timings_ms.push_back(elapsed_ms);
     }
 
-    const float total_ms = std::accumulate(timings_ms.begin(), timings_ms.end(), 0.0f);
-    const float avg_ms = total_ms / static_cast<float>(timings_ms.size());
-    const double sq_diff_sum = std::accumulate(
-        timings_ms.begin(), timings_ms.end(), 0.0,
-        [avg_ms](double acc, float elapsed_ms)
-        {
-            const double diff = static_cast<double>(elapsed_ms) - static_cast<double>(avg_ms);
-            return acc + diff * diff;
-        });
-    const double std_ms = std::sqrt(sq_diff_sum / static_cast<double>(timings_ms.size()));
-    const float min_ms = *std::min_element(timings_ms.begin(), timings_ms.end());
-    const float max_ms = *std::max_element(timings_ms.begin(), timings_ms.end());
-
-    const double avg_tflops = gemm_flops / static_cast<double>(avg_ms) / 1.0e9;
-    const double avg_gbps = matrix_bytes_total / static_cast<double>(avg_ms) / 1.0e6;
+    const TimingStats stats = summarize_timings(timings_ms, gemm_flops, matrix_bytes_total);
 
     std::cout << std::fixed << std::setprecision(3);
     std::cout << "scaled_mm libtorch benchmark\n";
@@ -263,12 +218,7 @@ int main(int argc, char** argv)
     std::cout << "  config: warps_m=" << opts.block_warps_m << " warps_n=" << opts.block_warps_n
               << " unroll_k=" << opts.unroll_k << " repeat_m=" << opts.repeat_m << " repeat_n=" << opts.repeat_n << "\n";
     std::cout << "  memory footprint: " << (matrix_bytes_total / (1024.0 * 1024.0)) << " MiB\n";
-    std::cout << "  avg ms: " << avg_ms << "\n";
-    std::cout << "  std ms: " << std_ms << "\n";
-    std::cout << "  min ms: " << min_ms << "\n";
-    std::cout << "  max ms: " << max_ms << "\n";
-    std::cout << "  avg TFLOP/s: " << avg_tflops << "\n";
-    std::cout << "  avg GB/s: " << avg_gbps << std::endl;
+    print_timing_stats(stats);
 
     CHECK_HIP(hipEventDestroy(stop));
     CHECK_HIP(hipEventDestroy(start));

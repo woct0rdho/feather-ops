@@ -7,13 +7,13 @@ works as long as `N` and `K` are multiples of 16.
 
 `scaled_mm_hip` picks the tile from the shape with the static heuristic below and hands it to the kernel
 through an opaque op, so `torch.compile` sees one node regardless of the shape class and the output
-allocation stays in the traced region. Pass `tile=` to pin it.
+allocation stays in the traced region.
 """
 
 import torch
 from torch.library import custom_op
 
-from .tiles import gemm_block_sizes
+from ._prepack import prepack_b_for_mma
 
 # Aliases named by the (block_m x block_n) box. The last field is the register-prefetch flag.
 _TILE_16x256 = (1, 8, 4, 1, 2, 0)
@@ -29,17 +29,8 @@ _TILE_128x128_U4 = (2, 4, 4, 4, 2, 0)
 _WEIGHT_L2_SMALL_BYTES = 8 << 20
 
 
-def select_scaled_mm_config(
-    M: int,
-    N: int,
-    K: int,
-    a_dtype: torch.dtype = torch.float16,
-    b_dtype: torch.dtype = torch.float8_e5m2,
-    out_dtype: torch.dtype = torch.bfloat16,
-) -> tuple[int, int, int, int, int, int]:
+def select_mm_fp8_config(M: int, N: int, K: int) -> tuple[int, int, int, int, int, int]:
     """Static tile choice for one shape."""
-    del a_dtype, b_dtype, out_dtype
-
     if M <= 16:
         return _TILE_16x256 if N >= 16384 else _TILE_16x64
     if M <= 128:
@@ -71,17 +62,6 @@ def select_scaled_mm_config(
     return _TILE_128x256
 
 
-def _launch(
-    a: torch.Tensor,
-    b_prepacked: torch.Tensor,
-    scale: torch.Tensor | None,
-    bias: torch.Tensor | None,
-    out: torch.Tensor,
-    tile: tuple[int, int, int, int, int, int],
-) -> None:
-    torch.ops.feather_ops.scaled_mm.default(a, b_prepacked, scale, bias, out, *tile)
-
-
 @custom_op("feather_ops::scaled_mm_auto", mutates_args=("out",))
 def _scaled_mm_auto(
     a: torch.Tensor,
@@ -91,46 +71,26 @@ def _scaled_mm_auto(
     out: torch.Tensor,
 ) -> None:
     """The heuristic behind an opaque boundary: `torch.compile` does not specialize on its branches."""
-    tile = select_scaled_mm_config(a.shape[0], b_prepacked.shape[1], a.shape[1], a.dtype, b_prepacked.dtype, out.dtype)
-    _launch(a, b_prepacked, scale, bias, out, tile)
+    tile = select_mm_fp8_config(a.shape[0], b_prepacked.shape[1], a.shape[1])
+    torch.ops.feather_ops.scaled_mm.default(a, b_prepacked, scale, bias, out, *tile)
 
 
 def scaled_mm_hip(
     a: torch.Tensor,
     b_prepacked: torch.Tensor,
-    scale: torch.Tensor | None,
-    bias: torch.Tensor | None,
-    out_dtype: torch.dtype,
-    tile: tuple[int, int, int, int, int, int] | None = None,
+    scale: torch.Tensor | None = None,
+    bias: torch.Tensor | None = None,
+    out_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
-    """`(a @ b^T) * scale + bias` against the prepacked fp8 weight `b_prepacked`.
-
-    `tile` overrides the heuristic.
-    """
+    """`(a @ b^T) * scale + bias` against the prepacked fp8 weight `b_prepacked`."""
     out = torch.empty((a.shape[0], b_prepacked.shape[1]), device=a.device, dtype=out_dtype)
-    if tile is None:
-        _scaled_mm_auto(a, b_prepacked, scale, bias, out)
-    else:
-        _launch(a, b_prepacked, scale, bias, out, tile)
+    _scaled_mm_auto(a, b_prepacked, scale, bias, out)
     return out
 
 
 def prepack_b_for_scaled_mm(b: torch.Tensor) -> torch.Tensor:
     """`[K, N]` fp8 -> `[K_pad/16, N, 16]`, the layout the kernel indexes.
 
-    `K` is zero-padded to a multiple of 128 (the widest K chunk a tile can ask for), which is what lets
-    the kernel run a ragged K without a staging branch. `comfy_feather/quant.py::prepack_transpose` is
-    the same permutation for a `[N, K]` weight and pads the same way.
+    `K` is zero-padded to a multiple of 128, the widest K chunk a tile can ask for.
     """
-    k, n = b.shape
-    k_pad = -(-k // 128) * 128
-    if k_pad != k:
-        padded = torch.zeros((k_pad, n), device=b.device, dtype=b.dtype)
-        padded[:k] = b
-        b = padded
-    return b.view(k_pad // 16, 16, n).permute(0, 2, 1).contiguous()
-
-
-def tile_shape(tile: tuple[int, int, int, int, int]) -> tuple[int, int, int]:
-    """`(block_m, block_n, chunk_k)` of a tile."""
-    return gemm_block_sizes(tile)
+    return prepack_b_for_mma(b, 16)

@@ -4,7 +4,7 @@ import argparse
 
 import torch
 
-from feather_ops.scaled_mm import prepack_b_for_scaled_mm, scaled_mm_hip
+from feather_ops.scaled_mm import prepack_b_for_scaled_mm
 
 
 def main():
@@ -16,7 +16,7 @@ def main():
     parser.add_argument("--no-bias", action="store_true")
     parser.add_argument("-N", type=int, default=8192, help="Matrix size (N x N)")
     parser.add_argument("--iters", type=int, default=10, help="Number of iterations to profile")
-    parser.add_argument("--config", type=str, default="1,8,4,8,2", help="Specific config to use, e.g. 1,8,4,8,2")
+    parser.add_argument("--config", type=str, default="1,8,4,8,2,0", help="Tile: warps_m,warps_n,unroll_k,repeat_m,repeat_n,prefetch")
     args = parser.parse_args()
 
     device = "cuda"
@@ -32,9 +32,11 @@ def main():
     values = [int(x.strip()) for x in args.config.split(",")]
     assert len(values) == 6, "--config is warps_m,warps_n,unroll_k,repeat_m,repeat_n,prefetch"
     cfg = (values[0], values[1], values[2], values[3], values[4], values[5])
+    out = torch.empty((m, n), device=device, dtype=torch.float16)
 
     def run_fn():
-        return scaled_mm_hip(a, b_prepacked, scale, bias, torch.float16, tile=cfg)
+        torch.ops.feather_ops.scaled_mm.default(a, b_prepacked, scale, bias, out, *cfg)
+        return out
 
     print("Warming up...")
     for _ in range(3):

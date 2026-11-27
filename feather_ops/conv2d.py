@@ -129,43 +129,26 @@ def prepack_conv2d_weight_3x3(weight: torch.Tensor) -> torch.Tensor:
     return w.view(groups * 18, 8, c_out).permute(0, 2, 1).contiguous()
 
 
-def _launch(
-    x: torch.Tensor,
-    w_packed: torch.Tensor,
-    bias: torch.Tensor | None,
-    out: torch.Tensor,
-    tile: tuple[int, int, int, int, int],
-    prefetch: bool,
-) -> None:
-    torch.ops.feather_ops.conv2d_3x3.default(x, w_packed, bias, out, *tile, prefetch)
-
-
 @custom_op("feather_ops::conv3x3_auto", mutates_args=("out",))
 def _conv3x3_auto(x: torch.Tensor, w_packed: torch.Tensor, bias: torch.Tensor | None, out: torch.Tensor) -> None:
     """The tile and prefetch heuristics behind an opaque boundary, so a compiled caller sees one node."""
     tile = select_conv3x3_config(w_packed.shape[1], x.shape[3])
     if tile is None:
         raise RuntimeError(f"no kernel tile for C_out={w_packed.shape[1]} W={x.shape[3]}")
-    _launch(x, w_packed, bias, out, tile, conv3x3_prefetch(tile, x.shape[1]))
+    torch.ops.feather_ops.conv2d_3x3.default(x, w_packed, bias, out, *tile, conv3x3_prefetch(tile, x.shape[1]))
 
 
 def conv3x3_prepacked(
     x: torch.Tensor,
     w_packed: torch.Tensor,
     bias: torch.Tensor | None = None,
-    tile: tuple[int, int, int, int, int] | None = None,
-    prefetch: bool | None = None,
 ) -> torch.Tensor:
     """3x3, stride 1, padding 1 conv over a prepacked weight. No fall back, no checking of extras.
 
-    `C_in` must be a multiple of 8. It need not be a multiple of 16 (the prepack zero pads). `tile` and
-    `prefetch` override the heuristics.
+    `C_in` must be a multiple of 8. It need not be a multiple of 16 (the prepack zero pads).
     """
     out = torch.empty((x.shape[0], w_packed.shape[1], x.shape[2], x.shape[3]), device=x.device, dtype=x.dtype)
-    if tile is None:
-        _conv3x3_auto(x, w_packed, bias, out)
-    else:
-        _launch(x, w_packed, bias, out, tile, conv3x3_prefetch(tile, x.shape[1]) if prefetch is None else prefetch)
+    _conv3x3_auto(x, w_packed, bias, out)
     return out
 
 

@@ -35,9 +35,13 @@ def _tensor(shape, dtype, seed=0):
     return torch.randn(shape, device="cuda", dtype=torch.float32).to(dtype)
 
 
-def _check(a, b, bias, tile=None, out=None):
+def _check(a, b, bias, tile=None):
     b_prepacked = prepack_b_for_mm_fp16(b)
-    out = mm_fp16_hip(a, b_prepacked, bias, torch.float16, tile=tile, out=out)
+    if tile is None:
+        out = mm_fp16_hip(a, b_prepacked, bias)
+    else:
+        out = torch.empty((a.shape[0], b.shape[1]), device=a.device, dtype=torch.float16)
+        torch.ops.feather_ops.mm_fp16.default(a, b_prepacked, bias, out, *tile)
     ref = scaled_mm_naive(a, b, None, bias, torch.float16)
     diff = (out.float() - ref.float()).abs()
     rel = (diff.norm() / ref.float().norm().clamp(min=1e-6)).item()
@@ -66,19 +70,13 @@ def test_every_tile(tile):
     assert max_abs <= ATOL, f"tile={tile} max_abs={max_abs:.3g}"
 
 
-def test_bias_optional_and_output_preallocated():
+def test_bias_optional():
     M, N, K = 96, 64, 128
     a = _tensor((M, K), torch.float16)
     b = _tensor((K, N), torch.float16)
-    b_prepacked = prepack_b_for_mm_fp16(b)
-    out = torch.empty((M, N), device="cuda", dtype=torch.float16)
-    returned = mm_fp16_hip(a, b_prepacked, None, torch.float16, out=out)
-    assert returned.data_ptr() == out.data_ptr()
-    ref = scaled_mm_naive(a, b, None, None, torch.float16)
-    diff = (out.float() - ref.float()).abs()
-    rel = (diff.norm() / ref.float().norm().clamp(min=1e-6)).item()
+    rel, max_abs = _check(a, b, None)
     assert rel <= RTOL, f"rel={rel:.3g}"
-    assert diff.max().item() <= ATOL
+    assert max_abs <= ATOL
 
 
 def test_heuristic_tiles_are_instantiated():

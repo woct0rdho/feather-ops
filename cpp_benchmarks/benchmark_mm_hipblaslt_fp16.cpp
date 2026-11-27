@@ -13,17 +13,7 @@
 #include <hip/hip_runtime.h>
 #include <hipblaslt/hipblaslt-ext.hpp>
 
-#define CHECK_HIP(cmd)                                                                                        \
-    do                                                                                                        \
-    {                                                                                                         \
-        hipError_t error__ = (cmd);                                                                           \
-        if (error__ != hipSuccess)                                                                            \
-        {                                                                                                     \
-            std::cerr << "HIP error: " << hipGetErrorString(error__) << " at " << __FILE__ << ':' << __LINE__ \
-                      << std::endl;                                                                           \
-            std::exit(EXIT_FAILURE);                                                                          \
-        }                                                                                                     \
-    } while (false)
+#include "benchmark_common.hpp"
 
 #define CHECK_HIPBLASLT(cmd)                                                                                        \
     do                                                                                                              \
@@ -52,7 +42,7 @@ void print_usage(const char* argv0)
 {
     std::cout << "Usage: " << argv0
               << " [--m M] [--n N] [--k K] [--batch B] [--warmup W] [--iters I] [--workspace-mb MB]\n"
-              << "Defaults: --m 8192 --n 8192 --k 8192 --batch 1 --warmup 3 --iters 10 --workspace-mb 64\n";
+              << "Defaults: --m 8192 --n 8192 --k 8192 --batch 1 --warmup 10 --iters 100 --workspace-mb 64\n";
 }
 
 Options parse_args(int argc, char** argv)
@@ -134,26 +124,6 @@ T* device_alloc(size_t count)
     T* ptr = nullptr;
     CHECK_HIP(hipMalloc(&ptr, count * sizeof(T)));
     return ptr;
-}
-
-void fill_random_half(half* ptr, size_t size) {
-    std::mt19937 gen(42);
-    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-    std::vector<half> host_data(size);
-    for (size_t i = 0; i < size; ++i) {
-        host_data[i] = static_cast<half>(dist(gen));
-    }
-    CHECK_HIP(hipMemcpy(ptr, host_data.data(), size * sizeof(half), hipMemcpyHostToDevice));
-}
-
-void fill_random_float(float* ptr, size_t size) {
-    std::mt19937 gen(42);
-    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-    std::vector<float> host_data(size);
-    for (size_t i = 0; i < size; ++i) {
-        host_data[i] = dist(gen);
-    }
-    CHECK_HIP(hipMemcpy(ptr, host_data.data(), size * sizeof(float), hipMemcpyHostToDevice));
 }
 
 int main(int argc, char** argv)
@@ -281,20 +251,7 @@ int main(int argc, char** argv)
         timings_ms.push_back(elapsed_ms);
     }
 
-    const float total_ms = std::accumulate(timings_ms.begin(), timings_ms.end(), 0.0f);
-    const float avg_ms = total_ms / static_cast<float>(timings_ms.size());
-    const double sq_diff_sum = std::accumulate(
-        timings_ms.begin(), timings_ms.end(), 0.0,
-        [avg_ms](double acc, float elapsed_ms)
-        {
-            const double diff = static_cast<double>(elapsed_ms) - static_cast<double>(avg_ms);
-            return acc + diff * diff;
-        });
-    const double std_ms = std::sqrt(sq_diff_sum / static_cast<double>(timings_ms.size()));
-    const float min_ms = *std::min_element(timings_ms.begin(), timings_ms.end());
-    const float max_ms = *std::max_element(timings_ms.begin(), timings_ms.end());
-
-    const double avg_tflops = gemm_flops / static_cast<double>(avg_ms) / 1.0e9;
+    const TimingStats stats = summarize_timings(timings_ms, gemm_flops, matrix_bytes_total);
 
     std::cout << std::fixed << std::setprecision(3);
     std::cout << "hipBLASLt FP16 benchmark\n";
@@ -307,11 +264,7 @@ int main(int argc, char** argv)
     std::cout << "  memory footprint: " << (matrix_bytes_total / (1024.0 * 1024.0)) << " MiB\n";
     std::cout << "  solution: " << gemm.getSolutionName() << '\n';
     std::cout << "  kernel: " << gemm.getKernelName() << '\n';
-    std::cout << "  avg ms: " << avg_ms << "\n";
-    std::cout << "  std ms: " << std_ms << "\n";
-    std::cout << "  min ms: " << min_ms << "\n";
-    std::cout << "  max ms: " << max_ms << "\n";
-    std::cout << "  avg TFLOP/s: " << avg_tflops << "\n";
+    print_timing_stats(stats);
 
     CHECK_HIP(hipFree(d_workspace));
     CHECK_HIP(hipFree(d_scale_alpha_vec));

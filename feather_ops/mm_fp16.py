@@ -7,13 +7,13 @@ are multiples of 16.
 
 `mm_fp16_hip` picks the tile from the shape with the static heuristic below and hands it to the
 kernel through an opaque op, so `torch.compile` sees one node regardless of the shape class and the
-output allocation stays in the traced region. Pass `tile=` to pin it.
+output allocation stays in the traced region.
 """
 
 import torch
 from torch.library import custom_op
 
-from .tiles import gemm_block_sizes
+from ._prepack import prepack_b_for_mma
 
 # Aliases named by the (block_m x block_n) box of one `MM_FP16_TILES` row.
 _TILE_16x16 = (1, 1, 2, 1, 1)
@@ -82,16 +82,6 @@ def select_mm_fp16_config(M: int, N: int, K: int) -> tuple[int, int, int, int, i
     return _TILE_128x128
 
 
-def _launch(
-    a: torch.Tensor,
-    b_prepacked: torch.Tensor,
-    bias: torch.Tensor | None,
-    out: torch.Tensor,
-    tile: tuple[int, int, int, int, int],
-) -> None:
-    torch.ops.feather_ops.mm_fp16.default(a, b_prepacked, bias, out, *tile)
-
-
 @custom_op("feather_ops::mm_fp16_auto", mutates_args=("out",))
 def _mm_fp16_auto(
     a: torch.Tensor,
@@ -101,48 +91,23 @@ def _mm_fp16_auto(
 ) -> None:
     """The heuristic behind an opaque boundary: `torch.compile` does not specialize on its branches."""
     tile = select_mm_fp16_config(a.shape[0], b_prepacked.shape[1], a.shape[1])
-    _launch(a, b_prepacked, bias, out, tile)
+    torch.ops.feather_ops.mm_fp16.default(a, b_prepacked, bias, out, *tile)
 
 
 def mm_fp16_hip(
     a: torch.Tensor,
     b_prepacked: torch.Tensor,
     bias: torch.Tensor | None = None,
-    out_dtype: torch.dtype = torch.float16,
-    tile: tuple[int, int, int, int, int] | None = None,
-    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """`a @ b_prepacked^T + bias` for fp16 `a` and an fp16 prepacked weight.
-
-    `tile` overrides the heuristic. `out` is optional for preallocation. The public path allocates here,
-    outside the custom op, which is what lets `torch.compile` pool the buffer.
-    """
-    if out_dtype is not torch.float16:
-        raise ValueError(f"mm_fp16_hip only supports float16 output, got {out_dtype}")
-    if out is None:
-        out = torch.empty((a.shape[0], b_prepacked.shape[1]), device=a.device, dtype=torch.float16)
-    if tile is None:
-        _mm_fp16_auto(a, b_prepacked, bias, out)
-    else:
-        _launch(a, b_prepacked, bias, out, tile)
+    """`a @ b_prepacked^T + bias` for fp16 `a` and an fp16 prepacked weight."""
+    out = torch.empty((a.shape[0], b_prepacked.shape[1]), device=a.device, dtype=torch.float16)
+    _mm_fp16_auto(a, b_prepacked, bias, out)
     return out
 
 
 def prepack_b_for_mm_fp16(b: torch.Tensor) -> torch.Tensor:
     """`[K, N]` fp16 -> `[K_pad/8, N, 8]`, the layout the kernel indexes.
 
-    `K` is zero-padded to a multiple of 128, the widest K chunk a tile can ask for. That is what lets
-    the kernel run a ragged K without a staging branch: the last chunk reads zeros for the padded rows.
+    `K` is zero-padded to a multiple of 128, the widest K chunk a tile can ask for.
     """
-    k, n = b.shape
-    k_pad = -(-k // 128) * 128
-    if k_pad != k:
-        padded = torch.zeros((k_pad, n), device=b.device, dtype=b.dtype)
-        padded[:k] = b
-        b = padded
-    return b.view(k_pad // 8, 8, n).permute(0, 2, 1).contiguous()
-
-
-def tile_shape(tile: tuple[int, int, int, int, int]) -> tuple[int, int, int]:
-    """`(block_m, block_n, chunk_k)` of a tile."""
-    return gemm_block_sizes(tile)
+    return prepack_b_for_mma(b, 8)

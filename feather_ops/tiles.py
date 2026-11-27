@@ -15,7 +15,10 @@ Tile formats, all `(block_warps_m, block_warps_n, ...)`, i.e. `block_m = 16 * wa
   block computes. The conv kernel has no `unroll_k`: its k loop is the nine taps.
 """
 
-CONV_TILES = [
+Tile5 = tuple[int, int, int, int, int]
+Tile6 = tuple[int, int, int, int, int, int]
+
+CONV_TILES: list[Tile5] = [
     (4, 4, 2, 4, 1),
     (4, 4, 2, 3, 1),
     (4, 4, 2, 2, 1),
@@ -56,7 +59,7 @@ CONV_TILES = [
     (2, 8, 2, 2, 2),
 ]
 
-INT8_TILES = [
+INT8_TILES: list[Tile5] = [
     (1, 1, 2, 1, 2),
     (1, 2, 2, 1, 2),
     (1, 4, 2, 1, 2),
@@ -81,7 +84,7 @@ INT8_TILES = [
     (4, 4, 2, 4, 4),
 ]
 
-SCALED_MM_TILES = [
+SCALED_MM_TILES: list[Tile6] = [
     (1, 1, 2, 1, 2, 0),
     (1, 1, 4, 1, 2, 0),
     (1, 2, 2, 1, 2, 0),
@@ -117,22 +120,22 @@ SCALED_MM_TILES = [
 
 # Pure fp16 geometry: (warps_m, warps_n, unroll_k, repeat_m, repeat_n). The scheduling booleans
 # (`A-WSGR`, `B-prefetch`) are chosen in `hip_kernel_fp16.cu`.
-MM_FP16_TILES = [
-    (1, 1, 2, 1, 1),   # 16x16
-    (2, 1, 2, 1, 1),   # 32x16
-    (1, 2, 2, 2, 2),   # 32x64
-    (1, 4, 2, 2, 2),   # 32x128
-    (2, 2, 2, 2, 2),   # 64x64
-    (2, 4, 2, 4, 1),   # 128x64
-    (2, 4, 2, 4, 2),   # 128x128
-    (4, 2, 2, 2, 4),   # 128x128, 8 warps
-    (2, 4, 2, 4, 3),   # 128x192
-    (2, 4, 2, 8, 2),   # 256x128
-    (2, 4, 4, 8, 2),   # 256x128 u4
-    (1, 4, 4, 4, 2),   # 64x128 u4
-    (1, 8, 2, 1, 2),   # 16x256
-    (1, 8, 2, 8, 2),   # 128x256
-    (2, 8, 2, 8, 2),   # 256x256
+MM_FP16_TILES: list[Tile5] = [
+    (1, 1, 2, 1, 1),  # 16x16
+    (2, 1, 2, 1, 1),  # 32x16
+    (1, 2, 2, 2, 2),  # 32x64
+    (1, 4, 2, 2, 2),  # 32x128
+    (2, 2, 2, 2, 2),  # 64x64
+    (2, 4, 2, 4, 1),  # 128x64
+    (2, 4, 2, 4, 2),  # 128x128
+    (4, 2, 2, 2, 4),  # 128x128, 8 warps
+    (2, 4, 2, 4, 3),  # 128x192
+    (2, 4, 2, 8, 2),  # 256x128
+    (2, 4, 4, 8, 2),  # 256x128 u4
+    (1, 4, 4, 4, 2),  # 64x128 u4
+    (1, 8, 2, 1, 2),  # 16x256
+    (1, 8, 2, 8, 2),  # 128x256
+    (2, 8, 2, 8, 2),  # 256x256
 ]
 
 

@@ -1,87 +1,92 @@
 #!/usr/bin/env python3
-"""Kernel-only sweep of `feather_ops.int8_scaled_mm` over the shared grid in bench/cells.py.
+"""Kernel-only benchmark of `feather_ops.int8_scaled_mm` over the shared grid.
 
 Every cell is (M, N_w, K_w) where N_w/K_w are the weight's output/input axes. The forward contracts K_w
 (out = N_w) and the backward contracts N_w (out = K_w), so one cell covers both directions of the same
-weight. Each schedule in `INT8_TILES` is a provider, so they are interleaved and paired against each
-other inside one run. `--heuristic` replaces them with the single schedule `select_int8_config` picks,
-and `--bf16` (on by default) adds the bf16 GEMM this kernel replaces as the control.
-
-Usage:
-    python -m bench.benchmark_int8_convrot.py                  # heuristic + bf16 control, every cell
-    python -m bench.benchmark_int8_convrot.py --all-configs    # every schedule as a provider
-    python -m bench.benchmark_int8_convrot.py --dir fwd --groups krea2,h3
-    python -m bench.benchmark_int8_convrot.py --configs 0,3    # a subset of the schedule table
+weight. `int8_fwd` and `int8_bwd` use the static heuristic. `--tiles` adds explicit schedules. The
+`bf16` row is a dequantized control with a preallocated output. The forward also uses a bias.
 """
 
 import argparse
+from collections.abc import Sequence
 
 import torch
 
-from bench.cells import cells
 from bench.protocol import Case, add_protocol_args, run_cases
-from feather_ops.int8_convrot import int8_scaled_mm, prepack_int8_weight, select_int8_config
-from feather_ops.tiles import INT8_TILES
+from bench.providers import add_int8_providers, add_mm_control
+from bench.shapes import add_shape_args, resolve_shapes
+from bench.tiles import add_tile_arg, parse_tiles
+from feather_ops.tiles import INT8_TILES, Tile5
 
 DEV = "cuda"
 DTYPE = torch.bfloat16
 
 
-def build_case(M: int, N_w: int, K_w: int, transposed_b: bool, configs, bf16: bool) -> Case:
+def build_case(
+    group: str,
+    M: int,
+    N_w: int,
+    K_w: int,
+    transposed_b: bool,
+    tiles: Sequence[Tile5],
+    bf16: bool,
+) -> Case:
+    direction = "bwd" if transposed_b else "fwd"
     contraction, n_out = (N_w, K_w) if transposed_b else (K_w, N_w)
     gen = torch.Generator(device=DEV).manual_seed(0)
     wq = torch.randint(-127, 128, (N_w, K_w), device=DEV, dtype=torch.int8, generator=gen)
-    packed = prepack_int8_weight(wq)
-    a = torch.randint(-127, 128, (M, contraction), device=DEV, dtype=torch.int8).contiguous()
+    a = torch.randint(-127, 128, (M, contraction), device=DEV, dtype=torch.int8, generator=gen)
     a_scale = torch.rand(M, device=DEV, dtype=torch.float32, generator=gen) * 0.02 + 1e-4
-    b_scale = None if transposed_b else (torch.rand(n_out, device=DEV, dtype=torch.float32) * 0.02 + 1e-4)
+    b_scale = None if transposed_b else torch.rand(n_out, device=DEV, dtype=torch.float32, generator=gen) * 0.02 + 1e-4
+    bias = None if transposed_b else torch.randn(n_out, device=DEV, dtype=DTYPE)
 
     providers = {}
+    add_int8_providers(
+        providers,
+        f"int8_{direction}",
+        a,
+        wq,
+        a_scale,
+        b_scale,
+        bias,
+        DTYPE,
+        transposed_b,
+        tiles,
+    )
     if bf16:
-        weight = torch.randn(contraction, n_out, device=DEV, dtype=DTYPE)
-        activation = a.to(DTYPE)
-        providers["bf16 gemm"] = lambda activation=activation, weight=weight: activation @ weight
+        weight = wq.to(DTYPE)
+        if b_scale is not None:
+            weight = weight * b_scale.to(DTYPE)[:, None]
+        activation = a.to(DTYPE) * a_scale.to(DTYPE)[:, None]
+        add_mm_control(
+            providers,
+            "bf16",
+            activation,
+            weight,
+            bias,
+            torch.empty((M, n_out), device=DEV, dtype=DTYPE),
+            transpose_b=not transposed_b,
+        )
 
-    def run(tile):
-        return lambda: int8_scaled_mm(a, packed, a_scale, b_scale, None, DTYPE, transposed_b, tile)
-
-    if configs is None:
-        picked = select_int8_config(M, n_out, contraction, transposed_b)
-        providers["hip (heuristic)"] = run(picked)
-    else:
-        for index in configs:
-            providers[f"hip cfg{index}"] = run(INT8_TILES[index])
-
-    direction = "bwd" if transposed_b else "fwd"
-    return Case(f"{direction} {M}x{n_out}x{contraction}", providers, scale=2 * M * n_out * contraction / 1e9)
+    return Case(f"{group} {direction} {M}x{n_out}x{contraction}", providers, scale=2 * M * n_out * contraction / 1e9)
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dir", choices=["fwd", "bwd", "both"], default="fwd")
-    parser.add_argument("--configs", default="", help="comma separated INT8_TILES indices. Default is the heuristic")
-    parser.add_argument("--all-configs", action="store_true", help="every schedule as a provider")
-    parser.add_argument("--groups", default="", help="comma separated grid groups (bench/cells.py)")
-    parser.add_argument("--no-bf16", action="store_true", help="do not time the bf16 GEMM control")
+    parser.add_argument("--no-bf16", action="store_true", help="do not time the bf16 control")
+    add_shape_args(parser)
+    add_tile_arg(parser, "--tiles", "explicit int8 schedules. No value means all")
     add_protocol_args(parser)
     args = parser.parse_args()
 
-    if args.all_configs:
-        configs = list(range(len(INT8_TILES)))
-    elif args.configs:
-        configs = [int(value) for value in args.configs.split(",")]
-    else:
-        configs = None
-
-    wanted = {value.strip() for value in args.groups.split(",")} if args.groups else None
+    tiles = parse_tiles(args.tiles, INT8_TILES)
     directions = {"fwd": [False], "bwd": [True], "both": [False, True]}[args.dir]
-    grid = [(M, N_w, K_w) for _group, M, N_w, K_w in cells(wanted)]
-
-    cases = [build_case(M, N_w, K_w, transposed_b, configs, not args.no_bf16) for transposed_b in directions for M, N_w, K_w in grid]
+    cases = [build_case(label, M, N_w, K_w, transposed_b, tiles, not args.no_bf16) for transposed_b in directions for label, M, N_w, K_w in resolve_shapes(args)]
     run_cases(
         cases,
         unit="TFLOPS",
-        control="bf16 gemm" if not args.no_bf16 else None,
+        control="bf16" if not args.no_bf16 else None,
         warmup=args.warmup,
         rounds=args.rounds,
         target_ms=args.target_ms,

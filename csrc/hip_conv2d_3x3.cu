@@ -532,6 +532,13 @@ struct ConvArgs {
 
 template <bool kIsBf16, int kWarpsM, int kWarpsN, int kRepeatM, int kRepeatN, int kRows>
 int launch_tile(const ConvArgs& args) {
+    // A tile that is larger than the image would compute negative block bases. The selector never
+    // returns one. Reject explicit low-level tiles at the same boundary.
+    constexpr int kBlockM = kWmmaM * kWarpsM * kRepeatM;
+    constexpr int kBlockN = kWmmaN * kWarpsN * kRepeatN;
+    if (args.C_out < kBlockM || args.W < kBlockN) {
+        return 1;
+    }
     // The two-row instantiations stage pixel pairs with 32-bit loads, which needs an even W. The tile
     // selector only returns a two-row tile for such a shape. Anything else is a caller error.
     if constexpr (kRows == 2) {

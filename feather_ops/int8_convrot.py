@@ -24,7 +24,7 @@ _TILE_MID = (2, 4, 2, 4, 2)  # 128x128, 256 threads
 _TILE_TALL = (2, 4, 2, 4, 4)  # 128x256, 256 threads
 
 
-def select_int8_config(M: int, N: int, K: int, transposed_b: bool) -> tuple[int, int, int, int, int]:
+def select_mm_int8_config(M: int, N: int, K: int, transposed_b: bool) -> tuple[int, int, int, int, int]:
     """Tile schedule for one (M, N, K) cell and direction."""
     out = K if transposed_b else N
     contraction = N if transposed_b else K
@@ -110,28 +110,6 @@ def quantize_convrot_activation(
     return q, scale
 
 
-def _launch(
-    a: torch.Tensor,
-    weight_prepacked: torch.Tensor,
-    a_scale: torch.Tensor,
-    weight_scale: torch.Tensor | None,
-    bias: torch.Tensor | None,
-    out: torch.Tensor,
-    transposed_b: bool,
-    tile: tuple[int, int, int, int, int],
-) -> None:
-    torch.ops.feather_ops.int8_scaled_mm.default(
-        a,
-        weight_prepacked.reshape(-1),
-        a_scale.reshape(-1).to(torch.float32),
-        None if weight_scale is None else weight_scale.reshape(-1).to(torch.float32),
-        bias,
-        out,
-        transposed_b,
-        *tile,
-    )
-
-
 @custom_op("feather_ops::int8_scaled_mm_auto", mutates_args=("out",))
 def _int8_scaled_mm_auto(
     a: torch.Tensor,
@@ -143,8 +121,20 @@ def _int8_scaled_mm_auto(
     transposed_b: bool,
 ) -> None:
     """The schedule heuristic behind an opaque boundary, so a compiled caller sees one node."""
-    tile = select_int8_config(a.shape[0], weight_prepacked.numel() // a.shape[1], a.shape[1], transposed_b)
-    _launch(a, weight_prepacked, a_scale, weight_scale, bias, out, transposed_b, tile)
+    contraction = a.shape[1]
+    n_out = weight_prepacked.numel() // contraction
+    weight_out, weight_in = (contraction, n_out) if transposed_b else (n_out, contraction)
+    tile = select_mm_int8_config(a.shape[0], weight_out, weight_in, transposed_b)
+    torch.ops.feather_ops.int8_scaled_mm.default(
+        a,
+        weight_prepacked,
+        a_scale,
+        weight_scale,
+        bias,
+        out,
+        transposed_b,
+        *tile,
+    )
 
 
 def int8_scaled_mm(
@@ -155,7 +145,6 @@ def int8_scaled_mm(
     bias: torch.Tensor | None = None,
     out_dtype: torch.dtype = torch.bfloat16,
     transposed_b: bool = False,
-    tile: tuple[int, int, int, int, int] | None = None,
 ) -> torch.Tensor:
     """`A @ W^T` (default) or `A @ W` (`transposed_b=True`) with per-row and per-output-channel scales.
 
@@ -169,7 +158,6 @@ def int8_scaled_mm(
         bias: `[N_out]` in `out_dtype`, forward only.
         out_dtype: `torch.bfloat16` or `torch.float16`.
         transposed_b: contract the weight's output axis instead of its input axis.
-        tile: pin the schedule instead of using `select_int8_config`.
 
     Returns:
         `[M, N_out]` in `out_dtype`.
@@ -184,10 +172,7 @@ def int8_scaled_mm(
         raise ValueError("transposed_b folds the weight scale into the activation quantization, so weight_scale must be None")
 
     out = torch.empty((M, n_out), device=a.device, dtype=out_dtype)
-    if tile is None:
-        _int8_scaled_mm_auto(a, weight_prepacked, a_scale, weight_scale, bias, out, transposed_b)
-    else:
-        _launch(a, weight_prepacked, a_scale, weight_scale, bias, out, transposed_b, tile)
+    _int8_scaled_mm_auto(a, weight_prepacked, a_scale, weight_scale, bias, out, transposed_b)
     return out
 
 

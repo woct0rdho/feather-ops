@@ -6,6 +6,7 @@ from feather_ops.conv2d import (
     conv2d,
     conv2d_miopen,
     conv3x3_eligibility,
+    conv3x3_prefetch,
     conv3x3_prepacked,
     prepack_conv2d_weight_3x3,
     select_backend,
@@ -59,6 +60,13 @@ def _reference(x, weight, bias):
     return F.conv2d(x.double(), weight.double(), bias.double() if bias is not None else None, 1, 1)
 
 
+def _run_conv(x, w_packed, bias, tile, prefetch=None):
+    out = torch.empty((x.shape[0], w_packed.shape[1], x.shape[2], x.shape[3]), device=x.device, dtype=x.dtype)
+    enabled = conv3x3_prefetch(tile, x.shape[1]) if prefetch is None else prefetch
+    torch.ops.feather_ops.conv2d_3x3.default(x, w_packed, bias, out, *tile, enabled)
+    return out
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize(("c_in", "c_out", "h", "w"), SHAPES)
 @pytest.mark.parametrize("with_bias", [True, False])
@@ -71,7 +79,7 @@ def test_conv3x3_matches_reference(dtype, c_in, c_out, h, w, with_bias):
     tile = select_conv3x3_config(c_out, w)
     assert tile is not None, f"the shape matrix is supported, but C_out={c_out} W={w} has no tile"
     packed = prepack_conv2d_weight_3x3(weight)
-    out = conv3x3_prepacked(x, packed, bias, tile=tile)
+    out = conv3x3_prepacked(x, packed, bias)
     ref = _reference(x, weight, bias)
     assert torch.isfinite(out).all()
     rel = float((out.double() - ref).norm() / ref.norm())
@@ -191,8 +199,8 @@ def test_two_rows_matches_one_row_exactly():
         weight = (torch.randn((c_out, c_in, 3, 3), device="cuda", dtype=torch.float32) * 0.05).to(torch.bfloat16)
         bias = (torch.randn((c_out,), device="cuda", dtype=torch.float32) * 0.1).to(torch.bfloat16)
         packed = prepack_conv2d_weight_3x3(weight)
-        one = conv3x3_prepacked(x, packed, bias, tile=_tile(*box, 1))
-        two = conv3x3_prepacked(x, packed, bias, tile=_tile(*box, 2))
+        one = _run_conv(x, packed, bias, _tile(*box, 1))
+        two = _run_conv(x, packed, bias, _tile(*box, 2))
         assert torch.equal(one, two), (c_out, h, w)
 
 
@@ -268,7 +276,7 @@ def test_supported_tiles_are_instantiated():
             x = torch.zeros((1, 16, max(w, 32), max(w, 32)), device="cuda", dtype=torch.bfloat16)
             packed = torch.zeros((18, c_out, 8), device="cuda", dtype=torch.bfloat16)
             for rows_wanted in {1, rows}:
-                out = conv3x3_prepacked(x, packed, None, tile=_tile(block_m, block_n, rows_wanted))
+                out = _run_conv(x, packed, None, _tile(block_m, block_n, rows_wanted))
                 assert out.shape == (1, c_out, max(w, 32), max(w, 32))
 
 
@@ -282,7 +290,7 @@ def test_compile_is_supported():
     assert tile is not None
 
     def run(inp, wk):
-        return conv3x3_prepacked(inp, wk, None, tile=tile)
+        return conv3x3_prepacked(inp, wk, None)
 
     compiled = torch.compile(run, fullgraph=True)
     out = compiled(x, packed)

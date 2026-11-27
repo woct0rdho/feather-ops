@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from feather_ops.naive import scaled_mm_naive
-from feather_ops.scaled_mm import prepack_b_for_scaled_mm, scaled_mm_hip
+from feather_ops.scaled_mm import prepack_b_for_scaled_mm, scaled_mm_hip, select_mm_fp8_config
 from feather_ops.tiles import SCALED_MM_TILES
 
 RTOL = 0.01
@@ -38,7 +38,11 @@ def _tensor(shape, dtype, seed=0):
 
 
 def _check(a, b_prepacked, scale, bias, out_dtype, tile=None):
-    out = scaled_mm_hip(a, b_prepacked, scale, bias, out_dtype, tile=tile)
+    if tile is None:
+        out = scaled_mm_hip(a, b_prepacked, scale, bias, out_dtype=out_dtype)
+    else:
+        out = torch.empty((a.shape[0], b_prepacked.shape[1]), device=a.device, dtype=out_dtype)
+        torch.ops.feather_ops.scaled_mm.default(a, b_prepacked, scale, bias, out, *tile)
     ref = scaled_mm_naive(a, b_prepacked, scale, bias, out_dtype, b_prepacked=True)
     diff = (out.float() - ref.float()).abs()
     rel = (diff.norm() / ref.float().norm().clamp(min=1e-6)).item()
@@ -84,6 +88,7 @@ def test_heuristic_matches_an_instantiated_tile():
     a = _tensor((4112, 1152), torch.bfloat16)
     b_prepacked = prepack_b_for_scaled_mm(_tensor((1152, 1152), torch.float8_e5m2))
     scale = torch.tensor(1.5, device="cuda", dtype=torch.float32)
+    assert select_mm_fp8_config(4112, 1152, 1152) in SCALED_MM_TILES
     rel, max_abs = _check(a, b_prepacked, scale, None, torch.bfloat16)
     assert rel <= RTOL
     assert max_abs <= ATOL[torch.bfloat16]

@@ -4,7 +4,7 @@ import argparse
 
 import torch
 
-from feather_ops.mm_fp16 import mm_fp16_hip, prepack_b_for_mm_fp16
+from feather_ops.mm_fp16 import prepack_b_for_mm_fp16
 
 
 def main():
@@ -28,10 +28,12 @@ def main():
     bias = None if args.no_bias else torch.randn(n, device=device, dtype=torch.float16)
 
     cfg = tuple(int(x.strip()) for x in args.config.split(","))
+    assert len(cfg) == 5, "--config is warps_m,warps_n,unroll_k,repeat_m,repeat_n"
     out = torch.empty((m, n), device=device, dtype=torch.float16)
 
     def run_fn():
-        return mm_fp16_hip(a, b_prepacked, bias, torch.float16, tile=cfg, out=out)
+        torch.ops.feather_ops.mm_fp16.default(a, b_prepacked, bias, out, *cfg)
+        return out
 
     print("Warming up...")
     for _ in range(3):

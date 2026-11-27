@@ -22,7 +22,7 @@ def test_compile_matches_eager(dynamic, shape):
     a, b_prepacked, b, bias = _inputs(M, N, K)
 
     def run(a, b_prepacked, bias):
-        return mm_fp16_hip(a, b_prepacked, bias, torch.float16)
+        return mm_fp16_hip(a, b_prepacked, bias)
 
     eager = run(a, b_prepacked, bias)
     compiled = torch.compile(run, fullgraph=True, dynamic=dynamic)(a, b_prepacked, bias)
