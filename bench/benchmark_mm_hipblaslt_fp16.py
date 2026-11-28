@@ -5,8 +5,8 @@ TT/TN/NT/NN are the layouts of (a, b) as the operator sees them. `torch` rows ma
 PyTorch's BLAS call actually uses for a row-major output.
 
 Usage:
-    python -m bench.benchmark_mm_hipblaslt_fp16.py
-    python -m bench.benchmark_mm_hipblaslt_fp16.py --sizes 2048,4096 --layouts TT,NN
+    python -m bench.benchmark_mm_hipblaslt_fp16
+    python -m bench.benchmark_mm_hipblaslt_fp16 --sizes 2048,4096 --layouts TT,NN
 """
 
 import argparse

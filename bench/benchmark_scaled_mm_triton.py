@@ -5,8 +5,8 @@ The HIP kernel has its own benchmark (`benchmark_scaled_mm_hip.py`). This one ke
 the two torch reference paths comparable under the same protocol.
 
 Usage:
-    python -m bench.benchmark_scaled_mm_triton.py
-    python -m bench.benchmark_scaled_mm_triton.py --sizes 1024,4096
+    python -m bench.benchmark_scaled_mm_triton
+    python -m bench.benchmark_scaled_mm_triton --sizes 1024,4096
 """
 
 import argparse

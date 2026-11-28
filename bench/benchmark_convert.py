@@ -4,8 +4,8 @@
 Reported as GB/s of traffic (read bf16 + write fp16 = 4 bytes per element).
 
 Usage:
-    python -m bench.benchmark_convert.py
-    python -m bench.benchmark_convert.py --sizes 1024,4096 --cold
+    python -m bench.benchmark_convert
+    python -m bench.benchmark_convert --sizes 1024,4096 --cold
 """
 
 import argparse
